@@ -37,6 +37,7 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.MedicalServices
@@ -72,8 +73,15 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -95,9 +103,7 @@ import com.example.model.WakeWordConfig
 import com.example.model.WakeWordState
 import com.example.ui.theme.AmberCaution
 import com.example.ui.theme.CrimsonSignal
-import com.example.ui.theme.HoloBlueGlow
-import com.example.ui.theme.HoloCyanGlow
-import com.example.ui.theme.StudioCobalt
+import com.example.ui.theme.LocalHologramPalette
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -121,6 +127,8 @@ fun ConsoleScreen(
     targetAppPackage: String?,
     overlayVisible: Boolean,
     backgroundServiceEnabled: Boolean,
+    failoverNotice: String? = null,
+    onDismissFailoverNotice: () -> Unit = {},
     onRunCommand: () -> Unit,
     onRunDemo: () -> Unit,
     onToggleVoice: () -> Unit,
@@ -192,10 +200,18 @@ fun ConsoleScreen(
 
     val liveTranscriptOrReply = when {
         voiceState is VoiceState.Listening && voiceState.partialText.isNotBlank() -> voiceState.partialText
+        voiceState is VoiceState.Error && agentStatus is AgentStatus.Idle -> voiceState.message
+        agentStatus is AgentStatus.Listening && agentStatus.partialTranscript.isNotBlank() -> agentStatus.partialTranscript
+        agentStatus is AgentStatus.Observing -> "Observing: ${agentStatus.goal}"
+        agentStatus is AgentStatus.Thinking -> "Thinking via ${agentStatus.providerLabel}..."
+        agentStatus is AgentStatus.Acting -> agentStatus.summary
+        agentStatus is AgentStatus.DryRunPreview -> agentStatus.reticle?.guideNote ?: agentStatus.summary
         agentStatus is AgentStatus.Completed -> agentStatus.summary
-        agentStatus is AgentStatus.DryRunPreview && agentStatus.reticle?.guideNote != null -> agentStatus.reticle.guideNote
+        agentStatus is AgentStatus.Halted -> agentStatus.reason
+        agentStatus is AgentStatus.Error -> agentStatus.message
         else -> ""
     }
+    val isStatusError = effectiveStage == HudStage.ERROR
 
     Box(
         modifier = Modifier
@@ -290,6 +306,40 @@ fun ConsoleScreen(
                     selectedMode = agentMode,
                     onSelectMode = onSelectAgentMode
                 )
+
+                if (!failoverNotice.isNullOrBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                        modifier = Modifier.testTag("console_failover_notice")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp)
+                        ) {
+                            Text(
+                                text = failoverNotice,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            IconButton(
+                                onClick = onDismissFailoverNotice
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Dismiss failover notice",
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
+                }
             }
 
             // Centerpiece: 7-Stage Blue Glowing JARVIS Hologram Orb + Skydive Pill
@@ -324,9 +374,9 @@ fun ConsoleScreen(
                     Text(
                         text = liveTranscriptOrReply,
                         style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (isStatusError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center,
-                        maxLines = 2,
+                        maxLines = 3,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier
                             .padding(top = 8.dp, start = 24.dp, end = 24.dp)
@@ -471,11 +521,12 @@ private fun HologramStagePill(
     onStopClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val palette = LocalHologramPalette.current
     val dotColor = when (stage) {
-        HudStage.IDLE -> HoloBlueGlow
-        HudStage.LISTENING -> HoloCyanGlow
-        HudStage.THINKING -> HoloBlueGlow
-        HudStage.WORKING -> StudioCobalt
+        HudStage.IDLE -> palette.primaryGlow
+        HudStage.LISTENING -> palette.accentGlow
+        HudStage.THINKING -> palette.primaryGlow
+        HudStage.WORKING -> palette.secondaryDeep
         HudStage.PAUSED -> AmberCaution
         HudStage.ERROR -> CrimsonSignal
         HudStage.DONE -> Color(0xFF10B981)
@@ -486,7 +537,7 @@ private fun HologramStagePill(
             .heightIn(min = 48.dp)
             .testTag("hologram_stage_pill"),
         shape = RoundedCornerShape(999.dp),
-        color = Color(0xFF0F172A),
+        color = palette.hudPillDark,
         shadowElevation = 6.dp,
         border = BorderStroke(1.dp, dotColor.copy(alpha = 0.55f))
     ) {
@@ -604,17 +655,18 @@ private fun HologramAgentOrb(
         label = "listeningBlend"
     )
 
+    val palette = LocalHologramPalette.current
     val coreBlue = when (stage) {
         HudStage.ERROR -> CrimsonSignal
         HudStage.PAUSED -> AmberCaution
-        HudStage.WORKING -> if (isDryRun) AmberCaution else StudioCobalt
-        HudStage.LISTENING -> StudioCobalt
-        else -> HoloBlueGlow
+        HudStage.WORKING -> if (isDryRun) AmberCaution else palette.secondaryDeep
+        HudStage.LISTENING -> palette.secondaryDeep
+        else -> palette.primaryGlow
     }
     val cyanAccent = when (stage) {
         HudStage.ERROR -> CrimsonSignal.copy(alpha = 0.72f)
         HudStage.PAUSED -> AmberCaution.copy(alpha = 0.72f)
-        else -> HoloCyanGlow
+        else -> palette.accentGlow
     }
     val haloTint = coreBlue.copy(alpha = if (stage != HudStage.IDLE) 0.36f else 0.22f)
 
@@ -867,6 +919,16 @@ private fun CommandTypingBar(
     onSend: () -> Unit,
     onStop: () -> Unit
 ) {
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
+    val dispatchSend = {
+        if (value.isNotBlank() && !isRunning) {
+            keyboardController?.hide()
+            focusManager.clearFocus()
+            onSend()
+        }
+    }
+
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(28.dp),
@@ -909,10 +971,32 @@ private fun CommandTypingBar(
 
             OutlinedTextField(
                 value = value,
-                onValueChange = onValueChange,
+                onValueChange = { updated ->
+                    if (updated.contains('\n')) {
+                        val cleaned = updated.replace("\n", "").trim()
+                        onValueChange(cleaned)
+                        if (cleaned.isNotBlank() && !isRunning) {
+                            keyboardController?.hide()
+                            focusManager.clearFocus()
+                            onSend()
+                        }
+                    } else {
+                        onValueChange(updated)
+                    }
+                },
                 modifier = Modifier
                     .weight(1f)
                     .heightIn(min = 48.dp)
+                    .onPreviewKeyEvent { event ->
+                        if (event.type == KeyEventType.KeyUp &&
+                            (event.key == Key.Enter || event.key == Key.NumPadEnter)
+                        ) {
+                            dispatchSend()
+                            true
+                        } else {
+                            false
+                        }
+                    }
                     .testTag("command_input_field"),
                 placeholder = {
                     Text(
@@ -920,10 +1004,10 @@ private fun CommandTypingBar(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 },
-                maxLines = 3,
+                singleLine = true,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                 keyboardActions = KeyboardActions(
-                    onSend = { if (value.isNotBlank() && !isRunning) onSend() }
+                    onSend = { dispatchSend() }
                 ),
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = Color.Transparent,
@@ -950,7 +1034,7 @@ private fun CommandTypingBar(
                 }
             } else {
                 IconButton(
-                    onClick = onSend,
+                    onClick = dispatchSend,
                     enabled = value.isNotBlank(),
                     modifier = Modifier.testTag("run_command_button"),
                     colors = IconButtonDefaults.iconButtonColors(

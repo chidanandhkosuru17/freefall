@@ -1,6 +1,7 @@
 package com.example.agent
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.GestureDescription
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -10,11 +11,13 @@ import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.KeyEvent
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
 import com.example.model.UiNodeSummary
 import kotlin.coroutines.resume
@@ -44,6 +47,14 @@ class FreefallAccessibilityService : AccessibilityService() {
 
     override fun onInterrupt() {
         Log.w(TAG, "FreefallAccessibilityService interrupted")
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        if (_instance.value === this) {
+            _instance.value = null
+        }
+        Log.w(TAG, "FreefallAccessibilityService unbound")
+        return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
@@ -505,5 +516,56 @@ class FreefallAccessibilityService : AccessibilityService() {
 
         @Volatile
         var onPanicStopCallback: ((String) -> Unit)? = null
+
+        fun isEnabledInSystemSettings(context: Context): Boolean {
+            val am = context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+            val enabledByManager = runCatching {
+                am?.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+                    ?.any { info ->
+                        val si = info.resolveInfo?.serviceInfo
+                        si != null &&
+                            si.packageName == context.packageName &&
+                            (si.name == FreefallAccessibilityService::class.java.name ||
+                                si.name.endsWith(".FreefallAccessibilityService"))
+                    } == true
+            }.getOrDefault(false)
+            if (enabledByManager) return true
+
+            val enabledRaw = runCatching {
+                Settings.Secure.getString(
+                    context.contentResolver,
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+                )
+            }.getOrNull()
+            return matchesEnabledServicesSetting(
+                enabledServices = enabledRaw,
+                packageName = context.packageName,
+                serviceClassName = FreefallAccessibilityService::class.java.name
+            )
+        }
+
+        fun matchesEnabledServicesSetting(
+            enabledServices: String?,
+            packageName: String,
+            serviceClassName: String
+        ): Boolean {
+            if (enabledServices.isNullOrBlank()) return false
+            val simpleName = serviceClassName.substringAfterLast('.')
+            return enabledServices
+                .split(':')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .any { entry ->
+                    val slashIdx = entry.indexOf('/')
+                    if (slashIdx <= 0) return@any false
+                    val entryPkg = entry.substring(0, slashIdx)
+                    val entryCls = entry.substring(slashIdx + 1)
+                    if (entryPkg != packageName) return@any false
+                    entryCls == serviceClassName ||
+                        entryCls == ".agent.$simpleName" ||
+                        entryCls == ".$simpleName" ||
+                        entryCls.endsWith(".$simpleName")
+                }
+        }
     }
 }

@@ -38,7 +38,7 @@ enum class ProviderType(
     CUSTOM_GEMINI(
         label = "Custom Gemini Key",
         defaultBaseUrl = "https://generativelanguage.googleapis.com/v1beta",
-        defaultModel = "gemini-2.5-flash",
+        defaultModel = "gemini-4-hydrogen",
         requiresApiKey = true,
         supportsLocalEndpoint = false
     ),
@@ -186,7 +186,7 @@ enum class HudStage {
 }
 
 data class VoiceSettingsConfig(
-    val speakReplies: Boolean = false,
+    val speakReplies: Boolean = true,
     val useOpenAiTts: Boolean = false,
     val sttLanguage: String = "en-US",
     val whisperLocalEnabled: Boolean = false,
@@ -208,6 +208,7 @@ data class SafetyPolicyConfig(
 
 data class PermissionReadiness(
     val accessibilityEnabled: Boolean = false,
+    val accessibilityEnabledInSettings: Boolean = false,
     val overlayEnabled: Boolean = false,
     val screenCaptureReady: Boolean = false,
     val micPermissionGranted: Boolean = false,
@@ -284,7 +285,9 @@ data class PayloadSnapshot(
     val rawResponseJson: String,
     val latencyMs: Long,
     val modelLabel: String,
-    val thumbnailBase64: String?
+    val thumbnailBase64: String?,
+    val autoSwitchedFrom: ProviderType? = null,
+    val failoverNotice: String? = null
 )
 
 sealed interface ConnectionTestState {
@@ -356,3 +359,59 @@ data class DoctorReport(
     val generatedAtMs: Long = System.currentTimeMillis()
 )
 
+enum class HologramTheme(
+    val label: String,
+    val subtitle: String
+) {
+    HOLOGRAM_BLUE(
+        label = "Hologram Blue",
+        subtitle = "Classic JARVIS arc-blue matrix"
+    ),
+    ARC_REACTOR_GOLD(
+        label = "Arc Reactor Gold",
+        subtitle = "Luminous Mark LXXXV amber gold"
+    ),
+    QUANTUM_CYAN(
+        label = "Quantum Cyan",
+        subtitle = "Electric quantum telemetry cyan"
+    ),
+    STELLAR_CRIMSON(
+        label = "Stellar Crimson",
+        subtitle = "High-contrast Stark crimson core"
+    )
+}
+
+enum class ModeVerificationStatus {
+    IDLE,
+    SIMULATING,
+    PASSED,
+    WARNING
+}
+
+data class ModeDiagnosticResult(
+    val mode: AgentMode,
+    val status: ModeVerificationStatus = ModeVerificationStatus.IDLE,
+    val readinessReady: Boolean = false,
+    val readinessSummary: String = "",
+    val simulationTrace: List<String> = emptyList(),
+    val summary: String = ""
+)
+
+data class SkydiveDiagnosticState(
+    val isRunning: Boolean = false,
+    val activeMode: AgentMode? = null,
+    val currentStageLabel: String = "",
+    val results: Map<AgentMode, ModeDiagnosticResult> = AgentMode.entries.associateWith {
+        ModeDiagnosticResult(mode = it)
+    }
+)
+
+data class SpeakingAudioState(
+    val isSpeaking: Boolean = false,
+    val amplitude: Float = 0f,
+    val bands: List<Float> = DEFAULT_WAVE_BANDS
+) {
+    companion object {
+        val DEFAULT_WAVE_BANDS = listOf(0.14f, 0.22f, 0.30f, 0.24f, 0.36f, 0.24f, 0.30f, 0.22f, 0.14f)
+    }
+}

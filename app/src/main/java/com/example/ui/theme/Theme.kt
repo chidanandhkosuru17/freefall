@@ -2,25 +2,31 @@ package com.example.ui.theme
 
 import android.app.Activity
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
+import com.example.model.HologramTheme
 
-private val FreefallDaylightColorScheme = lightColorScheme(
-    primary = HoloBluePrimary,
+val LocalHologramPalette = staticCompositionLocalOf { HologramPalette.HologramBlue }
+
+private fun buildDaylightColorScheme(palette: HologramPalette): ColorScheme = lightColorScheme(
+    primary = palette.primary,
     onPrimary = Color.White,
-    primaryContainer = HoloBlueTint,
-    onPrimaryContainer = HoloBlueInk,
-    secondary = StudioCobalt,
+    primaryContainer = palette.primaryContainer,
+    onPrimaryContainer = palette.onPrimaryContainer,
+    secondary = palette.secondaryDeep,
     onSecondary = Color.White,
-    secondaryContainer = StudioCobaltTint,
-    onSecondaryContainer = StudioCobaltInk,
+    secondaryContainer = palette.secondaryContainer,
+    onSecondaryContainer = palette.onSecondaryContainer,
     tertiary = AmberCaution,
     onTertiary = Color.White,
     tertiaryContainer = AmberCautionTint,
@@ -29,17 +35,17 @@ private val FreefallDaylightColorScheme = lightColorScheme(
     onError = Color.White,
     errorContainer = CrimsonSignalTint,
     onErrorContainer = CrimsonSignalInk,
-    background = DaylightMist,
+    background = palette.background,
     onBackground = InkSlate,
     surface = StudioWhite,
     onSurface = InkSlate,
-    surfaceVariant = SoftCoolSurface,
+    surfaceVariant = palette.surfaceVariant,
     onSurfaceVariant = SlateMuted,
     surfaceContainerLow = StudioWhite,
-    surfaceContainer = SoftCoolSurface,
-    surfaceContainerHigh = SurfaceHighestLight,
-    outline = HairlineSlate,
-    outlineVariant = SubtleDivider
+    surfaceContainer = palette.surfaceVariant,
+    surfaceContainerHigh = palette.surfaceHigh,
+    outline = palette.outline,
+    outlineVariant = palette.outlineVariant
 )
 
 val FreefallShapes = Shapes(
@@ -51,7 +57,13 @@ val FreefallShapes = Shapes(
 )
 
 @Composable
-fun FreefallTheme(content: @Composable () -> Unit) {
+fun FreefallTheme(
+    hologramTheme: HologramTheme = HologramTheme.HOLOGRAM_BLUE,
+    content: @Composable () -> Unit
+) {
+    val palette = HologramPalette.forTheme(hologramTheme)
+    val colorScheme = buildDaylightColorScheme(palette)
+
     val view = LocalView.current
     if (!view.isInEditMode) {
         SideEffect {
@@ -64,10 +76,13 @@ fun FreefallTheme(content: @Composable () -> Unit) {
         }
     }
 
-    MaterialTheme(
-        colorScheme = FreefallDaylightColorScheme,
-        typography = FreefallTypography,
-        shapes = FreefallShapes,
-        content = content
-    )
+    CompositionLocalProvider(LocalHologramPalette provides palette) {
+        MaterialTheme(
+            colorScheme = colorScheme,
+            typography = FreefallTypography,
+            shapes = FreefallShapes,
+            content = content
+        )
+    }
 }
+

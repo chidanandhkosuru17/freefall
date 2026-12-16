@@ -8,6 +8,9 @@ import com.google.firebase.FirebaseApp
 import com.google.firebase.appcheck.FirebaseAppCheck
 import com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory
 import com.google.firebase.appcheck.recaptcha.RecaptchaAppCheckProviderFactory
+import kotlin.coroutines.resume
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 
 private const val TAG = "AppCheckInit"
 
@@ -66,3 +69,39 @@ fun configureAppCheck(context: Context, intent: Intent?) {
         Log.e(TAG, "Failed to initialize Firebase App Check", e)
     }
 }
+
+fun isAppCheckReady(context: Context): Boolean = runCatching {
+    FirebaseApp.getApps(context).isNotEmpty() || FirebaseApp.initializeApp(context) != null
+}.getOrDefault(false)
+
+suspend fun forceRefreshAppCheckToken(context: Context, intent: Intent? = null): Result<String> {
+    configureAppCheck(context.applicationContext, intent)
+    val result = withTimeoutOrNull(8_000L) {
+        suspendCancellableCoroutine<Result<String>> { cont ->
+            try {
+                FirebaseAppCheck.getInstance()
+                    .getAppCheckToken(true)
+                    .addOnSuccessListener { token ->
+                        if (cont.isActive) {
+                            val value = token.token
+                            if (value.isNotBlank()) {
+                                Log.d(TAG, "Force-refreshed Firebase App Check token successfully.")
+                                cont.resume(Result.success(value))
+                            } else {
+                                cont.resume(Result.failure(IllegalStateException("App Check returned an empty token.")))
+                            }
+                        }
+                    }
+                    .addOnFailureListener { err ->
+                        Log.w(TAG, "Force-refreshing App Check token failed", err)
+                        if (cont.isActive) cont.resume(Result.failure(err))
+                    }
+            } catch (e: Exception) {
+                Log.e(TAG, "Exception requesting fresh App Check token", e)
+                if (cont.isActive) cont.resume(Result.failure(e))
+            }
+        }
+    }
+    return result ?: Result.failure(IllegalStateException("Timed out refreshing Firebase App Check token."))
+}
+

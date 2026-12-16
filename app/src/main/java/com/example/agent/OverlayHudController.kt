@@ -36,11 +36,16 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import com.example.R
 import com.example.model.AgentStatus
+import com.example.model.HologramTheme
 import com.example.model.HudStage
 import com.example.model.SafetyGateRequest
 import com.example.model.SafetyGateUserChoice
+import com.example.model.SpeakingAudioState
 import com.example.model.TargetReticleVisual
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
 
 class OverlayHudController(
     private val context: Context,
@@ -60,16 +65,135 @@ class OverlayHudController(
     private var pillContainerView: LinearLayout? = null
     private var pillDotView: View? = null
     private var pillLabelView: TextView? = null
+    private var waveformView: SpeakingWaveformView? = null
     private var hudParams: WindowManager.LayoutParams? = null
     private var hudAnimator: ValueAnimator? = null
     private var activeStage: HudStage = HudStage.IDLE
+    private var activeTheme: HologramTheme = HologramTheme.HOLOGRAM_BLUE
+    private var activeSpeakingState: SpeakingAudioState = SpeakingAudioState()
+    private var lastIsDryRun: Boolean = false
+    private var lastStatus: AgentStatus = AgentStatus.Idle
 
     private var reticleView: ReticleOverlayView? = null
     private var safetyModalView: LinearLayout? = null
 
+    private data class OverlayThemeColors(
+        val primaryInt: Int,
+        val glowInt: Int,
+        val accentInt: Int,
+        val deepInt: Int,
+        val shimmerTintInt: Int,
+        val pillBgInt: Int,
+        val pillBorderInt: Int
+    )
+
+    private fun colorsFor(theme: HologramTheme): OverlayThemeColors = when (theme) {
+        HologramTheme.HOLOGRAM_BLUE -> OverlayThemeColors(
+            primaryInt = Color.parseColor("#0284C7"),
+            glowInt = Color.parseColor("#0EA5E9"),
+            accentInt = Color.parseColor("#38BDF8"),
+            deepInt = Color.parseColor("#2563EB"),
+            shimmerTintInt = Color.argb(145, 224, 242, 254),
+            pillBgInt = Color.parseColor("#EC0F172A"),
+            pillBorderInt = Color.parseColor("#6638BDF8")
+        )
+        HologramTheme.ARC_REACTOR_GOLD -> OverlayThemeColors(
+            primaryInt = Color.parseColor("#B45309"),
+            glowInt = Color.parseColor("#F59E0B"),
+            accentInt = Color.parseColor("#FBBF24"),
+            deepInt = Color.parseColor("#D97706"),
+            shimmerTintInt = Color.argb(155, 254, 243, 199),
+            pillBgInt = Color.parseColor("#EC1C1407"),
+            pillBorderInt = Color.parseColor("#66FBBF24")
+        )
+        HologramTheme.QUANTUM_CYAN -> OverlayThemeColors(
+            primaryInt = Color.parseColor("#0E7490"),
+            glowInt = Color.parseColor("#06B6D4"),
+            accentInt = Color.parseColor("#22D3EE"),
+            deepInt = Color.parseColor("#0891B2"),
+            shimmerTintInt = Color.argb(150, 207, 250, 254),
+            pillBgInt = Color.parseColor("#EC071E24"),
+            pillBorderInt = Color.parseColor("#6622D3EE")
+        )
+        HologramTheme.STELLAR_CRIMSON -> OverlayThemeColors(
+            primaryInt = Color.parseColor("#B91C1C"),
+            glowInt = Color.parseColor("#EF4444"),
+            accentInt = Color.parseColor("#FB7185"),
+            deepInt = Color.parseColor("#DC2626"),
+            shimmerTintInt = Color.argb(150, 254, 226, 226),
+            pillBgInt = Color.parseColor("#EC22090D"),
+            pillBorderInt = Color.parseColor("#66FB7185")
+        )
+    }
+
     fun canDrawOverlays(): Boolean = Settings.canDrawOverlays(context)
 
+    fun updateTheme(theme: HologramTheme) {
+        if (activeTheme == theme) return
+        activeTheme = theme
+        mainHandler.post {
+            val colors = colorsFor(theme)
+            stageOrbView?.apply {
+                this.themeColors = colors
+                invalidate()
+            }
+            waveformView?.apply {
+                this.themeColors = colors
+                invalidate()
+            }
+            reticleView?.apply {
+                this.themeColors = colors
+                invalidate()
+            }
+            (pillContainerView?.background as? GradientDrawable)?.apply {
+                val density = context.resources.displayMetrics.density
+                setColor(colors.pillBgInt)
+                setStroke((1.2f * density).toInt(), colors.pillBorderInt)
+            }
+            if (hudRootView != null) {
+                updateHudStageVisuals(lastStatus, lastStatus.toHudStage(), lastIsDryRun)
+            }
+        }
+    }
+
+    fun updateSpeakingAudio(speakingState: SpeakingAudioState) {
+        activeSpeakingState = speakingState
+        if (speakingState.isSpeaking && !canDrawOverlays()) return
+        mainHandler.post {
+            if (speakingState.isSpeaking && canDrawOverlays()) {
+                ensureHudAttached()
+            }
+            val colors = colorsFor(activeTheme)
+            stageOrbView?.let { sv ->
+                sv.themeColors = colors
+                sv.speakingState = speakingState
+                sv.invalidate()
+            }
+            waveformView?.let { wv ->
+                wv.themeColors = colors
+                wv.updateWave(speakingState)
+                wv.visibility = if (speakingState.isSpeaking) View.VISIBLE else View.GONE
+            }
+            if (hudRootView != null) {
+                if (speakingState.isSpeaking) {
+                    pillContainerView?.visibility = View.VISIBLE
+                    if (lastStatus is AgentStatus.Idle) {
+                        pillLabelView?.text = "Speaking"
+                        (pillDotView?.background as? GradientDrawable)?.setColor(colors.accentInt)
+                    }
+                    val ampScale = 1.0f + 0.06f * speakingState.amplitude
+                    logoBubbleView?.scaleX = ampScale
+                    logoBubbleView?.scaleY = ampScale
+                } else {
+                    updateHudStageVisuals(lastStatus, lastStatus.toHudStage(), lastIsDryRun)
+                }
+            }
+        }
+    }
+
     fun showOrUpdateHud(status: AgentStatus, isDryRun: Boolean) {
+        lastStatus = status
+        lastIsDryRun = isDryRun
         if (!canDrawOverlays()) return
         mainHandler.post {
             ensureHudAttached()
@@ -105,6 +229,7 @@ class OverlayHudController(
             pillContainerView = null
             pillDotView = null
             pillLabelView = null
+            waveformView = null
             hudParams = null
         }
     }
@@ -130,7 +255,9 @@ class OverlayHudController(
             layoutParams = LinearLayout.LayoutParams(orbContainerSize, orbContainerSize)
         }
 
+        val themeColors = colorsFor(activeTheme)
         val stageCanvas = StageHoloOrbCanvasView(context).apply {
+            this.themeColors = themeColors
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
@@ -143,7 +270,7 @@ class OverlayHudController(
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.WHITE)
-                setStroke((2.5f * density).toInt(), Color.parseColor("#0EA5E9"))
+                setStroke((2.5f * density).toInt(), themeColors.glowInt)
             }
             elevation = 10 * density
             clipToOutline = true
@@ -185,8 +312,8 @@ class OverlayHudController(
             )
             background = GradientDrawable().apply {
                 cornerRadius = 999f * density
-                setColor(Color.parseColor("#EC0F172A"))
-                setStroke((1.2f * density).toInt(), Color.parseColor("#6638BDF8"))
+                setColor(themeColors.pillBgInt)
+                setStroke((1.2f * density).toInt(), themeColors.pillBorderInt)
             }
             elevation = 10 * density
             layoutParams = LinearLayout.LayoutParams(
@@ -201,7 +328,7 @@ class OverlayHudController(
         val dot = View(context).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#38BDF8"))
+                setColor(themeColors.accentInt)
             }
             layoutParams = LinearLayout.LayoutParams(dotSize, dotSize).apply {
                 marginEnd = (6 * density).toInt()
@@ -216,6 +343,17 @@ class OverlayHudController(
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             maxWidth = (150 * density).toInt()
+        }
+
+        val waveView = SpeakingWaveformView(context).apply {
+            this.themeColors = themeColors
+            visibility = if (activeSpeakingState.isSpeaking) View.VISIBLE else View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                (44 * density).toInt(),
+                (18 * density).toInt()
+            ).apply {
+                marginStart = (8 * density).toInt()
+            }
         }
 
         val stopBadgeSize = (18 * density).toInt()
@@ -246,6 +384,7 @@ class OverlayHudController(
 
         pill.addView(dot)
         pill.addView(label)
+        pill.addView(waveView)
         pill.addView(stopSquare)
 
         root.addView(orbHost)
@@ -361,6 +500,7 @@ class OverlayHudController(
             pillContainerView = pill
             pillDotView = dot
             pillLabelView = label
+            waveformView = waveView
             hudParams = params
         } catch (e: Exception) {
             Log.e(TAG, "Unable to attach 7-stage hologram HUD", e)
@@ -373,38 +513,48 @@ class OverlayHudController(
         val pill = pillContainerView ?: return
         val dot = pillDotView ?: return
         val label = pillLabelView ?: return
+        val wave = waveformView
         val density = context.resources.displayMetrics.density
 
         activeStage = stage
+        val colors = colorsFor(activeTheme)
+        stageView.themeColors = colors
         stageView.stage = stage
+        stageView.speakingState = activeSpeakingState
+        wave?.themeColors = colors
+        wave?.visibility = if (activeSpeakingState.isSpeaking) View.VISIBLE else View.GONE
 
-        val ringHex = when (stage) {
-            HudStage.IDLE -> if (isDryRun) "#D97706" else "#0EA5E9"
-            HudStage.LISTENING -> "#38BDF8"
-            HudStage.THINKING -> "#0EA5E9"
-            HudStage.WORKING -> if (isDryRun) "#F59E0B" else "#2563EB"
-            HudStage.PAUSED -> "#F59E0B"
-            HudStage.ERROR -> "#F43F5E"
-            HudStage.DONE -> "#0EA5E9"
+        val ringColor = when (stage) {
+            HudStage.IDLE -> if (isDryRun) Color.parseColor("#D97706") else colors.glowInt
+            HudStage.LISTENING -> colors.accentInt
+            HudStage.THINKING -> colors.glowInt
+            HudStage.WORKING -> if (isDryRun) Color.parseColor("#F59E0B") else colors.deepInt
+            HudStage.PAUSED -> Color.parseColor("#F59E0B")
+            HudStage.ERROR -> Color.parseColor("#F43F5E")
+            HudStage.DONE -> colors.glowInt
         }
 
-        val dotHex = when (stage) {
-            HudStage.IDLE -> "#0EA5E9"
-            HudStage.LISTENING -> "#38BDF8"
-            HudStage.THINKING -> "#60A5FA"
-            HudStage.WORKING -> if (isDryRun) "#F59E0B" else "#38BDF8"
-            HudStage.PAUSED -> "#F59E0B"
-            HudStage.ERROR -> "#F43F5E"
-            HudStage.DONE -> "#10B981"
+        val dotColor = when (stage) {
+            HudStage.IDLE -> colors.glowInt
+            HudStage.LISTENING -> colors.accentInt
+            HudStage.THINKING -> colors.accentInt
+            HudStage.WORKING -> if (isDryRun) Color.parseColor("#F59E0B") else colors.accentInt
+            HudStage.PAUSED -> Color.parseColor("#F59E0B")
+            HudStage.ERROR -> Color.parseColor("#F43F5E")
+            HudStage.DONE -> Color.parseColor("#10B981")
         }
 
         (bubble.background as? GradientDrawable)?.setStroke(
-            (if (stage == HudStage.IDLE) 2.5f else 3.2f * density).toInt(),
-            Color.parseColor(ringHex)
+            (if (stage == HudStage.IDLE && !activeSpeakingState.isSpeaking) 2.5f else 3.2f * density).toInt(),
+            ringColor
         )
-        (dot.background as? GradientDrawable)?.setColor(Color.parseColor(dotHex))
+        (dot.background as? GradientDrawable)?.setColor(dotColor)
+        (pill.background as? GradientDrawable)?.apply {
+            setColor(colors.pillBgInt)
+            setStroke((1.2f * density).toInt(), colors.pillBorderInt)
+        }
 
-        if (stage == HudStage.IDLE) {
+        if (stage == HudStage.IDLE && !activeSpeakingState.isSpeaking) {
             pill.visibility = View.GONE
             stopHudAnimator()
             stageView.phase = 0f
@@ -413,16 +563,17 @@ class OverlayHudController(
         }
 
         pill.visibility = View.VISIBLE
-        label.text = when (status) {
-            is AgentStatus.Listening -> status.partialTranscript.takeIf { it.isNotBlank() } ?: "Listening"
-            is AgentStatus.Observing -> "Thinking"
-            is AgentStatus.Thinking -> "Thinking"
-            is AgentStatus.Acting -> "Working"
-            is AgentStatus.DryRunPreview -> if (status.reticle?.isGuide == true) "Guiding" else "Working"
-            is AgentStatus.AwaitingSafety, is AgentStatus.Halted -> "Paused"
-            is AgentStatus.Error -> status.message.take(26)
-            is AgentStatus.Completed -> "Done"
-            AgentStatus.Idle -> ""
+        label.text = when {
+            status is AgentStatus.Idle && activeSpeakingState.isSpeaking -> "Speaking"
+            status is AgentStatus.Listening -> status.partialTranscript.takeIf { it.isNotBlank() } ?: "Listening"
+            status is AgentStatus.Observing -> "Thinking"
+            status is AgentStatus.Thinking -> "Thinking"
+            status is AgentStatus.Acting -> "Working"
+            status is AgentStatus.DryRunPreview -> if (status.reticle?.isGuide == true) "Guiding" else "Working"
+            status is AgentStatus.AwaitingSafety || status is AgentStatus.Halted -> "Paused"
+            status is AgentStatus.Error -> status.message.take(26)
+            status is AgentStatus.Completed -> if (activeSpeakingState.isSpeaking) "Speaking" else "Done"
+            else -> ""
         }
 
         val shouldAnimate = stage == HudStage.LISTENING || stage == HudStage.THINKING || stage == HudStage.WORKING
@@ -480,11 +631,16 @@ class OverlayHudController(
             return
         }
         val existing = reticleView
+        val colors = colorsFor(activeTheme)
         if (existing != null) {
+            existing.themeColors = colors
             existing.updateTarget(visual)
             return
         }
-        val view = ReticleOverlayView(context).apply { updateTarget(visual) }
+        val view = ReticleOverlayView(context).apply {
+            this.themeColors = colors
+            updateTarget(visual)
+        }
         val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         } else {
@@ -595,7 +751,7 @@ class OverlayHudController(
             text = "Approve"
             minHeight = minH
             setTextColor(Color.WHITE)
-            setBackgroundColor(Color.parseColor("#0284C7"))
+            setBackgroundColor(colorsFor(activeTheme).primaryInt)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -652,12 +808,79 @@ class OverlayHudController(
         safetyModalView = null
     }
 
+    private class SpeakingWaveformView(context: Context) : View(context) {
+        var themeColors: OverlayThemeColors = OverlayThemeColors(
+            primaryInt = Color.parseColor("#0284C7"),
+            glowInt = Color.parseColor("#0EA5E9"),
+            accentInt = Color.parseColor("#38BDF8"),
+            deepInt = Color.parseColor("#2563EB"),
+            shimmerTintInt = Color.argb(145, 224, 242, 254),
+            pillBgInt = Color.parseColor("#EC0F172A"),
+            pillBorderInt = Color.parseColor("#6638BDF8")
+        )
+        private var state: SpeakingAudioState = SpeakingAudioState()
+        private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            strokeCap = Paint.Cap.ROUND
+        }
+
+        fun updateWave(newState: SpeakingAudioState) {
+            state = newState
+            invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val bands = if (state.bands.isNotEmpty()) state.bands else SpeakingAudioState.DEFAULT_WAVE_BANDS
+            val count = bands.size
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f) return
+
+            val slotW = w / count
+            val barW = (slotW * 0.56f).coerceAtLeast(2f)
+            val cy = h / 2f
+            val maxBarH = h * 0.92f
+            val minBarH = h * 0.22f
+
+            bands.forEachIndexed { idx, level ->
+                val norm = level.coerceIn(0.12f, 1.0f)
+                val barH = minBarH + (maxBarH - minBarH) * norm
+                val left = idx * slotW + (slotW - barW) / 2f
+                val top = cy - barH / 2f
+                val bottom = cy + barH / 2f
+                barPaint.color = if (norm > 0.62f) {
+                    themeColors.accentInt
+                } else {
+                    themeColors.glowInt
+                }
+                barPaint.alpha = (180 + (75 * norm)).toInt().coerceIn(160, 255)
+                val r = barW / 2f
+                canvas.drawRoundRect(left, top, left + barW, bottom, r, r, barPaint)
+            }
+        }
+    }
+
     private class StageHoloOrbCanvasView(context: Context) : View(context) {
         var stage: HudStage = HudStage.IDLE
         var phase: Float = 0f
+        var speakingState: SpeakingAudioState = SpeakingAudioState()
+        var themeColors: OverlayThemeColors = OverlayThemeColors(
+            primaryInt = Color.parseColor("#0284C7"),
+            glowInt = Color.parseColor("#0EA5E9"),
+            accentInt = Color.parseColor("#38BDF8"),
+            deepInt = Color.parseColor("#2563EB"),
+            shimmerTintInt = Color.argb(145, 224, 242, 254),
+            pillBgInt = Color.parseColor("#EC0F172A"),
+            pillBorderInt = Color.parseColor("#6638BDF8")
+        )
 
         private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
+        }
+        private val waveBarPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
         }
         private val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
@@ -682,21 +905,28 @@ class OverlayHudController(
             val density = resources.displayMetrics.density
             val innerLogoR = 27f * density
 
+            if (speakingState.isSpeaking) {
+                drawSpeakingOrbEqualizer(canvas, cx, cy, innerLogoR, maxR, density)
+            }
+
             when (stage) {
                 HudStage.LISTENING -> {
-                    // 2 expanding concentric sonar ripple rings around logo (matching Skydive stage 2 in Hologram Blue)
                     val p1 = phase
                     val p2 = (phase + 0.5f) % 1f
                     listOf(p1, p2).forEach { p ->
                         val r = innerLogoR + (maxR - innerLogoR - 2f * density) * p
                         val alpha = ((1f - p) * 195).toInt().coerceIn(0, 255)
-                        ringPaint.color = Color.argb(alpha, 56, 189, 248)
+                        ringPaint.color = Color.argb(
+                            alpha,
+                            Color.red(themeColors.accentInt),
+                            Color.green(themeColors.accentInt),
+                            Color.blue(themeColors.accentInt)
+                        )
                         ringPaint.strokeWidth = (3.2f - 1.5f * p) * density
                         canvas.drawCircle(cx, cy, r, ringPaint)
                     }
                 }
                 HudStage.THINKING -> {
-                    // Diagonal glossy light shimmer sweep across hologram bubble
                     clipCirclePath.reset()
                     clipCirclePath.addCircle(cx, cy, innerLogoR + 2f * density, Path.Direction.CW)
                     canvas.save()
@@ -709,7 +939,7 @@ class OverlayHudController(
                         cy + innerLogoR,
                         intArrayOf(
                             Color.TRANSPARENT,
-                            Color.argb(145, 224, 242, 254),
+                            themeColors.shimmerTintInt,
                             Color.TRANSPARENT
                         ),
                         floatArrayOf(0f, 0.5f, 1f),
@@ -718,7 +948,12 @@ class OverlayHudController(
                     canvas.drawCircle(cx, cy, innerLogoR + 2f * density, shimmerPaint)
                     canvas.restore()
 
-                    ringPaint.color = Color.argb(150, 14, 165, 233)
+                    ringPaint.color = Color.argb(
+                        150,
+                        Color.red(themeColors.glowInt),
+                        Color.green(themeColors.glowInt),
+                        Color.blue(themeColors.glowInt)
+                    )
                     ringPaint.strokeWidth = 2.5f * density
                     canvas.drawArc(
                         RectF(cx - innerLogoR - 5f * density, cy - innerLogoR - 5f * density, cx + innerLogoR + 5f * density, cy + innerLogoR + 5f * density),
@@ -729,9 +964,13 @@ class OverlayHudController(
                     )
                 }
                 HudStage.WORKING -> {
-                    // Energized spinning orbital energy arc
                     val arcR = innerLogoR + 6f * density
-                    ringPaint.color = Color.argb(210, 37, 99, 235)
+                    ringPaint.color = Color.argb(
+                        210,
+                        Color.red(themeColors.deepInt),
+                        Color.green(themeColors.deepInt),
+                        Color.blue(themeColors.deepInt)
+                    )
                     ringPaint.strokeWidth = 3.2f * density
                     canvas.drawArc(
                         RectF(cx - arcR, cy - arcR, cx + arcR, cy + arcR),
@@ -758,17 +997,70 @@ class OverlayHudController(
                     }
                 }
                 HudStage.DONE -> {
-                    drawStageBadge(canvas, cx, cy, density, Color.parseColor("#0284C7")) {
-                        badgeStrokePaint.strokeWidth = 2.5f * density
-                        checkPath.reset()
-                        checkPath.moveTo(cx - 5.5f * density, cy + 0.5f * density)
-                        checkPath.lineTo(cx - 1.2f * density, cy + 4.8f * density)
-                        checkPath.lineTo(cx + 6.2f * density, cy - 4.2f * density)
-                        canvas.drawPath(checkPath, badgeStrokePaint)
+                    if (!speakingState.isSpeaking) {
+                        drawStageBadge(canvas, cx, cy, density, themeColors.primaryInt) {
+                            badgeStrokePaint.strokeWidth = 2.5f * density
+                            checkPath.reset()
+                            checkPath.moveTo(cx - 5.5f * density, cy + 0.5f * density)
+                            checkPath.lineTo(cx - 1.2f * density, cy + 4.8f * density)
+                            checkPath.lineTo(cx + 6.2f * density, cy - 4.2f * density)
+                            canvas.drawPath(checkPath, badgeStrokePaint)
+                        }
                     }
                 }
                 HudStage.IDLE -> Unit
             }
+        }
+
+        private fun drawSpeakingOrbEqualizer(
+            canvas: Canvas,
+            cx: Float,
+            cy: Float,
+            innerLogoR: Float,
+            maxR: Float,
+            density: Float
+        ) {
+            val bands = if (speakingState.bands.isNotEmpty()) {
+                speakingState.bands
+            } else {
+                SpeakingAudioState.DEFAULT_WAVE_BANDS
+            }
+            val rayCount = 18
+            val baseR = innerLogoR + 3.5f * density
+            val maxExt = (maxR - baseR - 2f * density).coerceAtLeast(4f * density)
+
+            waveBarPaint.strokeWidth = 2.4f * density
+            for (i in 0 until rayCount) {
+                val bandLevel = bands[i % bands.size].coerceIn(0.12f, 1f)
+                val angle = (i.toDouble() / rayCount) * 2.0 * PI
+                val cosA = cos(angle).toFloat()
+                val sinA = sin(angle).toFloat()
+                val startR = baseR
+                val endR = baseR + (2.5f * density) + maxExt * bandLevel
+
+                waveBarPaint.color = Color.argb(
+                    (175 + (80 * bandLevel)).toInt().coerceIn(140, 255),
+                    Color.red(themeColors.accentInt),
+                    Color.green(themeColors.accentInt),
+                    Color.blue(themeColors.accentInt)
+                )
+                canvas.drawLine(
+                    cx + cosA * startR,
+                    cy + sinA * startR,
+                    cx + cosA * endR,
+                    cy + sinA * endR,
+                    waveBarPaint
+                )
+            }
+
+            ringPaint.color = Color.argb(
+                (100 + 120 * speakingState.amplitude).toInt().coerceIn(90, 230),
+                Color.red(themeColors.glowInt),
+                Color.green(themeColors.glowInt),
+                Color.blue(themeColors.glowInt)
+            )
+            ringPaint.strokeWidth = 2.0f * density
+            canvas.drawCircle(cx, cy, baseR - 1f * density, ringPaint)
         }
 
         private inline fun drawStageBadge(
@@ -790,6 +1082,15 @@ class OverlayHudController(
 
     private class ReticleOverlayView(context: Context) : View(context) {
         private var visual: TargetReticleVisual? = null
+        var themeColors: OverlayThemeColors = OverlayThemeColors(
+            primaryInt = Color.parseColor("#0284C7"),
+            glowInt = Color.parseColor("#0EA5E9"),
+            accentInt = Color.parseColor("#38BDF8"),
+            deepInt = Color.parseColor("#2563EB"),
+            shimmerTintInt = Color.argb(145, 224, 242, 254),
+            pillBgInt = Color.parseColor("#EC0F172A"),
+            pillBorderInt = Color.parseColor("#6638BDF8")
+        )
 
         private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
@@ -831,10 +1132,11 @@ class OverlayHudController(
             super.onDraw(canvas)
             val v = visual ?: return
             val accent = when {
-                v.isGuide -> Color.parseColor("#0284C7")
+                v.isGuide -> themeColors.primaryInt
                 v.isDryRun -> Color.parseColor("#D97706")
-                else -> Color.parseColor("#0EA5E9")
+                else -> themeColors.glowInt
             }
+            noteTextPaint.color = themeColors.primaryInt
             val cx = v.xNorm.coerceIn(0.05f, 0.95f) * width
             val cy = v.yNorm.coerceIn(0.05f, 0.95f) * height
 

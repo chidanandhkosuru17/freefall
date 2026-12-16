@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.AgentMode
+import com.example.model.HologramTheme
 import com.example.model.ModelProviderConfig
 import com.example.model.ProviderType
 import com.example.model.SafetyPolicyConfig
@@ -57,7 +58,7 @@ class SettingsRepository(
 
     val voiceSettings: Flow<VoiceSettingsConfig> = dataStore.data.map { prefs ->
         VoiceSettingsConfig(
-            speakReplies = prefs[KEY_SPEAK_REPLIES] ?: false,
+            speakReplies = prefs[KEY_SPEAK_REPLIES] ?: true,
             useOpenAiTts = prefs[KEY_USE_OPENAI_TTS] ?: false,
             sttLanguage = prefs[KEY_STT_LANGUAGE]?.takeIf { it.isNotBlank() } ?: "en-US",
             whisperLocalEnabled = prefs[KEY_WHISPER_LOCAL_ENABLED] ?: false,
@@ -114,6 +115,12 @@ class SettingsRepository(
 
     val overlayHudEnabled: Flow<Boolean> = dataStore.data.map { prefs ->
         prefs[KEY_OVERLAY_HUD_ENABLED] ?: true
+    }
+
+    val hologramTheme: Flow<HologramTheme> = dataStore.data.map { prefs ->
+        val raw = prefs[KEY_HOLOGRAM_THEME]
+        raw?.let { name -> HologramTheme.entries.firstOrNull { it.name == name } }
+            ?: HologramTheme.HOLOGRAM_BLUE
     }
 
     suspend fun ensureMcpToken(): String {
@@ -298,6 +305,10 @@ class SettingsRepository(
         dataStore.edit { it[KEY_OVERLAY_HUD_ENABLED] = enabled }
     }
 
+    suspend fun setHologramTheme(theme: HologramTheme) {
+        dataStore.edit { it[KEY_HOLOGRAM_THEME] = theme.name }
+    }
+
     companion object {
         private val KEY_DRY_RUN = booleanPreferencesKey("dry_run_enabled")
         private val KEY_AGENT_MODE = stringPreferencesKey("agent_mode")
@@ -326,6 +337,7 @@ class SettingsRepository(
         private val KEY_WAKE_CHIME = booleanPreferencesKey("wake_word_chime")
         private val KEY_BACKGROUND_SERVICE = booleanPreferencesKey("background_service_enabled")
         private val KEY_OVERLAY_HUD_ENABLED = booleanPreferencesKey("overlay_hud_enabled")
+        private val KEY_HOLOGRAM_THEME = stringPreferencesKey("hologram_theme")
 
         private fun modelKey(type: ProviderType) = stringPreferencesKey("model_${type.name}")
         private fun baseUrlKey(type: ProviderType) = stringPreferencesKey("base_url_${type.name}")

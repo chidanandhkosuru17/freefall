@@ -2,10 +2,12 @@ package com.example.ui
 
 import android.Manifest
 import android.app.Application
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.provider.Settings
+import android.view.accessibility.AccessibilityManager
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -19,6 +21,7 @@ import com.example.model.AgentMode
 import com.example.model.AgentStatus
 import com.example.model.ConnectionTestState
 import com.example.model.DoctorReport
+import com.example.model.HologramTheme
 import com.example.model.InstalledAppInfo
 import com.example.model.McpServerState
 import com.example.model.ModelProviderConfig
@@ -26,6 +29,7 @@ import com.example.model.PermissionReadiness
 import com.example.model.ProviderType
 import com.example.model.SafetyGateUserChoice
 import com.example.model.SafetyPolicyConfig
+import com.example.model.SkydiveDiagnosticState
 import com.example.model.VoiceSettingsConfig
 import com.example.model.WakeWordConfig
 import com.example.model.WakeWordState
@@ -62,6 +66,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val agentMode: StateFlow<AgentMode> = settingsRepo.agentMode
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AgentMode.DRIVE)
+
+    val hologramTheme: StateFlow<HologramTheme> = settingsRepo.hologramTheme
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), HologramTheme.HOLOGRAM_BLUE)
+
+    val diagnosticState: StateFlow<SkydiveDiagnosticState> = orchestrator.diagnosticState
+    val failoverNotice: StateFlow<String?> = orchestrator.failoverNotice
 
     val voiceSettings: StateFlow<VoiceSettingsConfig> = settingsRepo.voiceSettings
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), VoiceSettingsConfig())
@@ -102,12 +112,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _doctorRunning = MutableStateFlow(false)
     val doctorRunning: StateFlow<Boolean> = _doctorRunning.asStateFlow()
 
+    private val accessibilityMgr = ctx.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+    private val accessibilityStateListener = AccessibilityManager.AccessibilityStateChangeListener {
+        _permissionPulse.value = _permissionPulse.value + 1
+    }
+
     private val _permissionPulse = MutableStateFlow(0)
     val permissionReadiness: StateFlow<PermissionReadiness> = combine(
         FreefallAccessibilityService.instance,
         screenMgr.isReady,
         _permissionPulse
     ) { a11y, captureReady, _ ->
+        val a11yInSettings = FreefallAccessibilityService.isEnabledInSystemSettings(ctx)
         val micOk = ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
         val callOk = ContextCompat.checkSelfPermission(ctx, Manifest.permission.CALL_PHONE) ==
@@ -124,6 +140,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         PermissionReadiness(
             accessibilityEnabled = a11y != null,
+            accessibilityEnabledInSettings = a11yInSettings,
             overlayEnabled = Settings.canDrawOverlays(ctx),
             screenCaptureReady = captureReady,
             micPermissionGranted = micOk,
@@ -135,11 +152,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), PermissionReadiness())
 
     init {
+        accessibilityMgr?.addAccessibilityStateChangeListener(accessibilityStateListener)
         loadInstalledApps()
         orchestrator.syncBackgroundAndOverlayOnResume()
         viewModelScope.launch {
             settingsRepo.ensureMcpToken()
         }
+    }
+
+    override fun onCleared() {
+        accessibilityMgr?.removeAccessibilityStateChangeListener(accessibilityStateListener)
+        super.onCleared()
     }
 
     fun refreshPermissions() {
@@ -154,7 +177,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun runCommand(goal: String = _commandInput.value, source: String = "TEXT") {
         val trimmed = goal.trim()
         if (trimmed.isEmpty()) return
-        _commandInput.value = trimmed
+        if (source == "TEXT") {
+            _commandInput.value = ""
+        } else {
+            _commandInput.value = trimmed
+        }
         orchestrator.startTask(trimmed, source)
     }
 
@@ -222,6 +249,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setAgentMode(mode: AgentMode) {
         viewModelScope.launch { settingsRepo.setAgentMode(mode) }
+    }
+
+    fun setHologramTheme(theme: HologramTheme) {
+        viewModelScope.launch { settingsRepo.setHologramTheme(theme) }
+    }
+
+    fun refreshSkydiveDiagnostics() {
+        orchestrator.refreshSkydiveDiagnosticsReadiness()
+    }
+
+    fun simulateSkydiveMode(mode: AgentMode) {
+        orchestrator.simulateSkydiveMode(mode)
+    }
+
+    fun verifyAllSkydiveModes() {
+        orchestrator.verifyAllSkydiveModes()
+    }
+
+    fun stopDiagnosticSimulation() {
+        orchestrator.stopDiagnosticSimulation()
     }
 
     fun setSpeakReplies(enabled: Boolean) {
@@ -304,7 +351,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setActiveProvider(providerType: ProviderType) {
-        viewModelScope.launch { settingsRepo.setActiveProvider(providerType) }
+        viewModelScope.launch {
+            settingsRepo.setActiveProvider(providerType)
+            orchestrator.dismissFailoverNotice()
+        }
+    }
+
+    fun dismissFailoverNotice() {
+        orchestrator.dismissFailoverNotice()
+    }
+
+    fun refreshBuiltinGeminiToken() {
+        viewModelScope.launch {
+            _connectionTests.value = _connectionTests.value + (ProviderType.BUILTIN_GEMINI to ConnectionTestState.Testing)
+            val result = orchestrator.refreshBuiltinGeminiTokenAndTest()
+            _connectionTests.value = _connectionTests.value + (ProviderType.BUILTIN_GEMINI to result)
+        }
     }
 
     fun saveProviderProfile(
@@ -316,6 +378,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         viewModelScope.launch {
             settingsRepo.updateProviderProfile(providerType, modelId, baseUrl, visionEnabled, newApiKey)
+            orchestrator.dismissFailoverNotice()
         }
     }
 
@@ -328,7 +391,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _connectionTests.value = _connectionTests.value + (providerType to ConnectionTestState.Testing)
             val cfg = settingsRepo.providerConfigs.first()[providerType]
                 ?: ModelProviderConfig(providerType = providerType)
-            val result = orchestrator.modelRouter.testConnection(cfg)
+            var result = orchestrator.modelRouter.testConnection(cfg)
+            if (result is ConnectionTestState.Failure &&
+                providerType != ProviderType.BUILTIN_GEMINI &&
+                com.example.ai.ModelRouter.shouldAutoSwitchToBuiltinGemini(providerType, IllegalStateException(result.error))
+            ) {
+                settingsRepo.setActiveProvider(ProviderType.BUILTIN_GEMINI)
+                result = ConnectionTestState.Failure(
+                    "${result.error} Auto-switched to keyless Built-in Gemini."
+                )
+            }
             _connectionTests.value = _connectionTests.value + (providerType to result)
         }
     }

@@ -101,8 +101,9 @@ object SafetyClassifier {
             )
         }
 
-        // 4. Code-enforced Send / Submit check (if user toggled it ON)
+        // 4. Code-enforced Send / Submit check (if user toggled it ON; direct CALL_CONTACT never pauses here)
         if (policy.requireConfirmSend &&
+            action.action != AgentActionType.CALL_CONTACT &&
             (action.action in setOf(
                 AgentActionType.SEND_SMS,
                 AgentActionType.SEND_EMAIL,

@@ -134,7 +134,7 @@ class PhoneActionExecutor(private val context: Context) {
         val hasSmsPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.SEND_SMS) ==
             PackageManager.PERMISSION_GRANTED
         if (!hasSmsPerm) {
-            return false to "Send SMS permission is required for direct texting. Grant it in Setup."
+            return sendSmsDraft(resolved.second, message)
         }
 
         val smsManager = resolveDefaultSmsManager()

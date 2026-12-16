@@ -6,7 +6,9 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.ContextCompat
+import com.example.ai.GeminiAiClient
 import com.example.ai.ModelRouter
+import com.example.ai.isAppCheckReady
 import com.example.data.local.SettingsRepository
 import com.example.model.ConnectionTestState
 import com.example.model.DoctorCheckItem
@@ -28,11 +30,20 @@ object DoctorDiagnostics {
         val checks = mutableListOf<DoctorCheckItem>()
 
         val a11yReady = FreefallAccessibilityService.instance.value != null
+        val a11yInSettings = FreefallAccessibilityService.isEnabledInSystemSettings(context)
         checks += DoctorCheckItem(
             title = "Accessibility Control",
-            detail = if (a11yReady) "Connected (multi-window UI & touch ready)" else "Disabled",
+            detail = when {
+                a11yReady -> "Connected (multi-window UI & touch ready)"
+                a11yInSettings -> "Enabled in Settings, but Android paused binding"
+                else -> "Disabled"
+            },
             passed = a11yReady,
-            fixInstruction = "Settings → Accessibility → Installed apps → Freefall Touch & Key Agent → Turn On",
+            fixInstruction = if (a11yInSettings) {
+                "Settings → Accessibility → Freefall Touch & Key Agent → Toggle Off then On (or allow Unrestricted battery)"
+            } else {
+                "Settings → Accessibility → Installed apps → Freefall Touch & Key Agent → Turn On"
+            },
             fixTarget = DoctorFixTarget.ACCESSIBILITY
         )
 
@@ -106,6 +117,19 @@ object DoctorDiagnostics {
             )
         }
 
+        val appCheckReady = isAppCheckReady(context)
+        checks += DoctorCheckItem(
+            title = "Built-in Gemini App Check",
+            detail = if (appCheckReady) {
+                "Keyless Firebase AI Logic active (no expiring user key)"
+            } else {
+                "Firebase App Check not initialized"
+            },
+            passed = appCheckReady,
+            fixInstruction = "Open Models tab → Built-in Gemini → Refresh Token",
+            fixTarget = DoctorFixTarget.MODELS
+        )
+
         val visibleKeyNames = collectVisibleApiKeyNames(settingsRepository)
         val activeType = settingsRepository.activeProviderType.first()
         val configs = settingsRepository.providerConfigs.first()
@@ -117,26 +141,43 @@ object DoctorDiagnostics {
         checks += DoctorCheckItem(
             title = "Selected Model Key (${activeConfig.providerType.label})",
             detail = if (hasRequiredKey) {
-                "Key ready for ${activeConfig.modelId}"
+                if (activeType == ProviderType.BUILTIN_GEMINI) {
+                    "Keyless (${activeConfig.modelId}) — never expires"
+                } else {
+                    "Key ready for ${activeConfig.modelId}"
+                }
             } else {
-                "Missing API key for ${activeConfig.providerType.label}"
+                "Missing API key (will auto-switch to keyless Built-in Gemini)"
             },
             passed = hasRequiredKey,
-            fixInstruction = "Open Models tab → Select ${activeConfig.providerType.label} → Save API key",
+            fixInstruction = "Open Models tab → Switch to Built-in Gemini or save key",
             fixTarget = DoctorFixTarget.MODELS
         )
 
         var reachable: Boolean? = null
-        var modelNote = if (!hasRequiredKey) "Skipped live ping — API key missing" else "Not pinged"
+        var modelNote = if (!hasRequiredKey) "Key missing — auto-failover to keyless Built-in Gemini enabled" else "Not pinged"
         if (testLiveModel && hasRequiredKey) {
-            when (val res = modelRouter.testConnection(activeConfig)) {
+            var res = modelRouter.testConnection(activeConfig)
+            if (res is ConnectionTestState.Failure &&
+                activeType == ProviderType.BUILTIN_GEMINI &&
+                GeminiAiClient.isAuthOrTokenExpiryMessage(res.error)
+            ) {
+                res = modelRouter.refreshBuiltinGeminiTokenAndTest()
+            }
+            when (res) {
                 is ConnectionTestState.Success -> {
                     reachable = true
                     modelNote = "${res.message} (${res.latencyMs}ms)"
                 }
                 is ConnectionTestState.Failure -> {
                     reachable = false
-                    modelNote = res.error
+                    modelNote = if (activeType != ProviderType.BUILTIN_GEMINI &&
+                        ModelRouter.shouldAutoSwitchToBuiltinGemini(activeType, IllegalStateException(res.error))
+                    ) {
+                        "${res.error} • Will auto-switch to keyless Built-in Gemini"
+                    } else {
+                        res.error
+                    }
                 }
                 else -> Unit
             }

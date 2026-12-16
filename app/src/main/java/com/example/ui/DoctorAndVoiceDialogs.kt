@@ -279,7 +279,7 @@ internal fun VoiceAndPrivacyDialog(
                         Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                             Text("Speak Replies", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                "Speaks answers on-device via Android TTS (off by default)",
+                                "Speaks answers in JARVIS male voice & drives floating HUD waveform",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

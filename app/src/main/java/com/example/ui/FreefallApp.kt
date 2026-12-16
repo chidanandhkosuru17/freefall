@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Warning
@@ -34,6 +35,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -48,6 +50,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -125,6 +130,10 @@ fun FreefallApp(
     val connectionTests by viewModel.connectionTests.collectAsStateWithLifecycle()
     val mcpConfig by viewModel.mcpConfig.collectAsStateWithLifecycle()
     val mcpState by viewModel.mcpState.collectAsStateWithLifecycle()
+    val hologramTheme by viewModel.hologramTheme.collectAsStateWithLifecycle()
+    val diagnosticState by viewModel.diagnosticState.collectAsStateWithLifecycle()
+    val failoverNotice by viewModel.failoverNotice.collectAsStateWithLifecycle()
+    var showSettingsDialog by remember { mutableStateOf(false) }
 
     val activeConfig = providerConfigs[activeProviderType]
         ?: ModelProviderConfig(providerType = activeProviderType)
@@ -149,7 +158,11 @@ fun FreefallApp(
                 FreefallTopBar(
                     isActive = agentStatus.isActive,
                     agentMode = agentMode,
-                    onStopClick = { viewModel.emergencyStop("Header Emergency Stop") }
+                    onStopClick = { viewModel.emergencyStop("Header Emergency Stop") },
+                    onOpenSettings = {
+                        viewModel.refreshSkydiveDiagnostics()
+                        showSettingsDialog = true
+                    }
                 )
             },
             bottomBar = {
@@ -238,6 +251,8 @@ fun FreefallApp(
                                 targetAppPackage = targetAppPackage,
                                 overlayVisible = overlayVisible,
                                 backgroundServiceEnabled = backgroundServiceEnabled,
+                                failoverNotice = failoverNotice,
+                                onDismissFailoverNotice = viewModel::dismissFailoverNotice,
                                 onRunCommand = { viewModel.runCommand() },
                                 onRunDemo = viewModel::runOfflineDemo,
                                 onToggleVoice = onToggleVoice,
@@ -286,6 +301,9 @@ fun FreefallApp(
                                 connectionTests = connectionTests,
                                 mcpConfig = mcpConfig,
                                 mcpState = mcpState,
+                                failoverNotice = failoverNotice,
+                                onDismissFailoverNotice = viewModel::dismissFailoverNotice,
+                                onRefreshBuiltinToken = viewModel::refreshBuiltinGeminiToken,
                                 onSelectProvider = viewModel::setActiveProvider,
                                 onSaveProfile = viewModel::saveProviderProfile,
                                 onClearKey = viewModel::clearProviderKey,
@@ -327,13 +345,26 @@ fun FreefallApp(
             onChoice = viewModel::resolveSafetyGate
         )
     }
+
+    if (showSettingsDialog) {
+        SettingsAndDiagnosticsDialog(
+            currentTheme = hologramTheme,
+            diagnosticState = diagnosticState,
+            onSelectTheme = viewModel::setHologramTheme,
+            onSimulateMode = viewModel::simulateSkydiveMode,
+            onVerifyAllModes = viewModel::verifyAllSkydiveModes,
+            onStopSimulation = viewModel::stopDiagnosticSimulation,
+            onDismiss = { showSettingsDialog = false }
+        )
+    }
 }
 
 @Composable
 private fun FreefallTopBar(
     isActive: Boolean,
     agentMode: AgentMode,
-    onStopClick: () -> Unit
+    onStopClick: () -> Unit,
+    onOpenSettings: () -> Unit
 ) {
     val isCautionMode = agentMode == AgentMode.DRY_RUN || agentMode == AgentMode.GUIDE
     Surface(
@@ -373,58 +404,75 @@ private fun FreefallTopBar(
                     )
                 }
 
-                if (isActive) {
-                    Button(
-                        onClick = onStopClick,
-                        modifier = Modifier.heightIn(min = 48.dp).testTag("topbar_stop_button"),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.error,
-                            contentColor = MaterialTheme.colorScheme.onError
-                        ),
-                        shape = RoundedCornerShape(999.dp)
-                    ) {
-                        Text("STOP", fontWeight = FontWeight.Bold)
-                    }
-                } else {
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = if (isCautionMode) {
-                            MaterialTheme.colorScheme.tertiaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.primaryContainer
-                        },
-                        border = BorderStroke(
-                            1.dp,
-                            if (isCautionMode) {
-                                MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f)
-                            } else {
-                                MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)
-                            }
-                        )
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    if (isActive) {
+                        Button(
+                            onClick = onStopClick,
+                            modifier = Modifier.heightIn(min = 48.dp).testTag("topbar_stop_button"),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.error,
+                                contentColor = MaterialTheme.colorScheme.onError
+                            ),
+                            shape = RoundedCornerShape(999.dp)
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(7.dp)
-                                    .background(
-                                        if (isCautionMode) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary,
-                                        CircleShape
-                                    )
-                            )
-                            Text(
-                                text = agentMode.shortTag,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = if (isCautionMode) {
-                                    MaterialTheme.colorScheme.onTertiaryContainer
+                            Text("STOP", fontWeight = FontWeight.Bold)
+                        }
+                    } else {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (isCautionMode) {
+                                MaterialTheme.colorScheme.tertiaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.primaryContainer
+                            },
+                            border = BorderStroke(
+                                1.dp,
+                                if (isCautionMode) {
+                                    MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f)
                                 } else {
-                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)
                                 }
                             )
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .background(
+                                            if (isCautionMode) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary,
+                                            CircleShape
+                                        )
+                                )
+                                Text(
+                                    text = agentMode.shortTag,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (isCautionMode) {
+                                        MaterialTheme.colorScheme.onTertiaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                    }
+                                )
+                            }
                         }
+                    }
+
+                    IconButton(
+                        onClick = onOpenSettings,
+                        modifier = Modifier.testTag("open_settings_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Settings,
+                            contentDescription = "Open JARVIS Settings and Skydive Diagnostics",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(22.dp)
+                        )
                     }
                 }
             }

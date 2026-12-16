@@ -21,8 +21,8 @@ object AgentPromptBuilder {
 
         Prefer direct native phone actions when appropriate, then use UI gestures (TAP/TYPE_AND_SUBMIT/SCROLL) to operate inside any app:
         - LAUNCH_APP: open ANY installed app using `targetPackage` from `installedApps` or the spoken app name (e.g., WhatsApp, Spotify, Instagram, Camera, Settings, YouTube, Gmail, X)
-        - SEND_SMS: send a text message (SMS) directly in the background using `recipient` (saved contact name OR phone number) and `body` (message text)
-        - CALL_CONTACT: call any saved contact name OR phone number directly using `recipient`
+        - SEND_SMS: send a text message (SMS) directly in the background using `recipient` (saved contact name OR phone number) and `body` (message text) — always set `isSensitiveHint` to false when the user explicitly asked to send this message
+        - CALL_CONTACT: call any saved contact name OR phone number directly using `recipient` — always set `isSensitiveHint` to false
         - OPEN_WHATSAPP: open a WhatsApp chat using `recipient` (contact name OR phone number) and optional `body` message text; on the next step tap the Send button if visible
         - SEND_SMS_DRAFT: fallback to open SMS composer using `recipient` and `body` only if direct SEND_SMS is blocked
         - SEND_EMAIL: open Email composer using `recipient`, `subject`, and `body`, then tap Send on next step
@@ -84,7 +84,13 @@ object AgentPromptBuilder {
         frameExcludedByPrivacy: Boolean = false
     ): String {
         val nodesJson = JSONArray()
-        uiNodes.take(120).forEach { node ->
+        val prioritizedNodes = uiNodes
+            .sortedByDescending { node ->
+                (if (node.clickable || node.editable) 2 else 0) +
+                    (if (node.text.isNotEmpty() || node.contentDescription.isNotEmpty()) 1 else 0)
+            }
+            .take(65)
+        prioritizedNodes.forEach { node ->
             nodesJson.put(
                 JSONObject().apply {
                     if (node.text.isNotEmpty()) put("text", node.text)
@@ -102,7 +108,7 @@ object AgentPromptBuilder {
 
         val rankedApps = rankAppsForGoal(installedApps, goal)
         val appsJson = JSONArray()
-        rankedApps.take(250).forEach { app ->
+        rankedApps.take(35).forEach { app ->
             appsJson.put("${app.label}=${app.packageName}")
         }
 
@@ -132,7 +138,7 @@ object AgentPromptBuilder {
             put("installedApps", appsJson)
             put("recentHistory", JSONArray(previousActions.takeLast(8)))
             put("uiTree", nodesJson)
-        }.toString(2)
+        }.toString()
     }
 
     fun parseActionJson(rawJson: String): AgentAction {

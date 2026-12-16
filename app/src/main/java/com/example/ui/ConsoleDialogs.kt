@@ -166,8 +166,13 @@ internal fun AllPermissionsSetupDialog(
     onMic: () -> Unit,
     onNotifications: () -> Unit
 ) {
+    val a11yDesc = when {
+        readiness.accessibilityEnabled -> "Connected — tap, scroll & multi-window control active"
+        readiness.accessibilityEnabledInSettings -> "Switch is ON in Settings — Android is binding (toggle Off & On if stuck)"
+        else -> "Required to tap, scroll & control every app"
+    }
     val hooks = listOf(
-        Triple("Accessibility Touch Agent", "Required to tap, scroll & control every app", readiness.accessibilityEnabled to onAccessibility),
+        Triple("Accessibility Touch Agent", a11yDesc, readiness.accessibilityEnabled to onAccessibility),
         Triple("Display Over Other Apps", "Keeps the compact Freefall logo floating everywhere", readiness.overlayEnabled to onOverlay),
         Triple("Screen Vision Capture", "Lets AI inspect any third-party app screen", readiness.screenCaptureReady to onScreenCapture),
         Triple("Send SMS Directly", "Dispatches text messages in background", readiness.smsPermissionGranted to onSms),

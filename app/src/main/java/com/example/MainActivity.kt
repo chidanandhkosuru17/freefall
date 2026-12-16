@@ -21,6 +21,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ai.configureAppCheck
 import com.example.ui.FreefallApp
@@ -116,6 +117,36 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            LaunchedEffect(Unit) {
+                val prefs = getSharedPreferences("freefall_prefs", Context.MODE_PRIVATE)
+                val alreadyPrompted = prefs.getBoolean("initial_runtime_perms_asked", false)
+                if (!alreadyPrompted) {
+                    val needed = buildList {
+                        if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                            add(Manifest.permission.RECORD_AUDIO)
+                        }
+                        if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+                            add(Manifest.permission.READ_CONTACTS)
+                        }
+                        if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED) {
+                            add(Manifest.permission.CALL_PHONE)
+                        }
+                        if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) {
+                            add(Manifest.permission.SEND_SMS)
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                            ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                        ) {
+                            add(Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                    }
+                    prefs.edit().putBoolean("initial_runtime_perms_asked", true).apply()
+                    if (needed.isNotEmpty()) {
+                        batchRuntimePermissionsLauncher.launch(needed.toTypedArray())
+                    }
+                }
+            }
+
             LaunchedEffect(requestMicNow) {
                 if (requestMicNow) {
                     pendingMicPromptTrigger.value = false
@@ -123,7 +154,9 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            FreefallTheme {
+            val hologramTheme by vm.hologramTheme.collectAsStateWithLifecycle()
+
+            FreefallTheme(hologramTheme = hologramTheme) {
                 FreefallApp(
                     viewModel = vm,
                     onOpenAccessibilitySettings = {
@@ -234,6 +267,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        configureAppCheck(this, intent)
         if (intent.getBooleanExtra(EXTRA_REQUEST_MIC, false)) {
             pendingMicPromptTrigger.value = true
         }

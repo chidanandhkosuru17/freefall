@@ -17,6 +17,12 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 
+class ApiKeyExpiredOrInvalidException(
+    val providerType: ProviderType,
+    val statusCode: Int?,
+    message: String
+) : IOException(message)
+
 class ByomHttpClient {
 
     private val client = OkHttpClient.Builder()
@@ -33,7 +39,11 @@ class ByomHttpClient {
         thumbnailBase64: String?
     ): Pair<AgentAction, PayloadSnapshot> = withContext(Dispatchers.IO) {
         if (config.providerType.requiresApiKey && apiKey.isNullOrBlank()) {
-            throw IllegalStateException("${config.providerType.label} requires an API key. Add one in Models.")
+            throw ApiKeyExpiredOrInvalidException(
+                config.providerType,
+                null,
+                "${config.providerType.label} requires an API key."
+            )
         }
 
         val startedMs = System.currentTimeMillis()
@@ -48,7 +58,7 @@ class ByomHttpClient {
             ProviderType.BUILTIN_GEMINI -> error("BUILTIN_GEMINI is handled by GeminiAiClient")
         }
 
-        val rawResponseBody = executeCall(request)
+        val rawResponseBody = executeCall(config.providerType, request)
         val extractedContent = extractContentFromResponse(config.providerType, rawResponseBody)
         val parsedAction = AgentPromptBuilder.parseActionJson(extractedContent)
         val latency = System.currentTimeMillis() - startedMs
@@ -80,7 +90,7 @@ class ByomHttpClient {
                 ProviderType.OLLAMA_LOCAL -> buildOpenAiCompatibleRequest(config, apiKey, pingPrompt, null)
                 ProviderType.BUILTIN_GEMINI -> error("Handled by GeminiAiClient")
             }
-            val body = executeCall(request)
+            val body = executeCall(config.providerType, request)
             val elapsed = System.currentTimeMillis() - startedMs
             if (body.isNotBlank()) {
                 ConnectionTestState.Success("${config.modelId} reachable", elapsed)
@@ -237,10 +247,17 @@ class ByomHttpClient {
         return request to stepPromptJson
     }
 
-    private fun executeCall(request: Request): String {
+    private fun executeCall(providerType: ProviderType, request: Request): String {
         client.newCall(request).execute().use { response ->
             val bodyStr = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
+                if (isExpiredOrInvalidKeyResponse(response.code, bodyStr)) {
+                    throw ApiKeyExpiredOrInvalidException(
+                        providerType = providerType,
+                        statusCode = response.code,
+                        message = "${providerType.label} API key expired or rejected (HTTP ${response.code})."
+                    )
+                }
                 throw IOException("HTTP ${response.code}: ${bodyStr.take(300)}")
             }
             return bodyStr
@@ -281,5 +298,22 @@ class ByomHttpClient {
     companion object {
         private const val TAG = "ByomHttpClient"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val KEY_EXPIRY_PHRASES = listOf(
+            "api_key_invalid",
+            "api key expired",
+            "api_key_expired",
+            "key expired",
+            "invalid_api_key",
+            "incorrect api key",
+            "invalid api key",
+            "invalid x-api-key",
+            "authentication_error"
+        )
+
+        fun isExpiredOrInvalidKeyResponse(statusCode: Int?, body: String): Boolean {
+            if (statusCode == 401 || statusCode == 403) return true
+            val lower = body.lowercase()
+            return KEY_EXPIRY_PHRASES.any { it in lower }
+        }
     }
 }

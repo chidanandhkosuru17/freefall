@@ -1,5 +1,6 @@
 package com.example.ai
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.util.Log
 import com.example.model.AgentAction
@@ -23,7 +24,9 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeout
 
-class GeminiAiClient {
+class GeminiAiClient(
+    private val appContext: Context? = null
+) {
 
     private val actionSchema = Schema.obj(
         properties = mapOf(
@@ -85,6 +88,36 @@ class GeminiAiClient {
         buildActionModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL)
     }
 
+    private val primaryQuickAnswerModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-4-hydrogen",
+            systemInstruction = content {
+                text("You are JARVIS, an intelligent, crisp, fast-acting voice assistant. Answer accurately and concisely in 1 to 3 clear sentences suitable for both reading and speaking aloud, in the user's language.")
+            },
+            generationConfig = generationConfig {
+                maxOutputTokens = 1024
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = ThinkingLevel.LOW
+                }
+            }
+        )
+    }
+
+    private val fallbackQuickAnswerModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-3.5-flash-lite",
+            systemInstruction = content {
+                text("You are JARVIS, an intelligent, crisp, fast-acting voice assistant. Answer accurately and concisely in 1 to 3 clear sentences suitable for both reading and speaking aloud, in the user's language.")
+            },
+            generationConfig = generationConfig {
+                maxOutputTokens = 1024
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = ThinkingLevel.MINIMAL
+                }
+            }
+        )
+    }
+
     private val primaryPingModel by lazy {
         buildPingModel("gemini-4-hydrogen", ThinkingLevel.LOW)
     }
@@ -130,13 +163,15 @@ class GeminiAiClient {
         return false
     }
 
-    private suspend fun <T> runWithFallback(
+    private suspend fun <T> executePrimaryWithFallback(
         primary: GenerativeModel,
         fallback: GenerativeModel,
+        primaryTimeoutMs: Long,
+        fallbackTimeoutMs: Long,
         block: suspend (GenerativeModel, String) -> T
     ): T {
         try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary, PRIMARY_MODEL_ID) }
+            return withTimeout(primaryTimeoutMs) { block(primary, PRIMARY_MODEL_ID) }
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
             Log.w(TAG, "Primary Gemini timed out; falling back to $FALLBACK_MODEL_ID", e)
@@ -146,7 +181,50 @@ class GeminiAiClient {
             if (!isTransientAiFailure(e)) throw e
             Log.w(TAG, "Primary Gemini transient error; falling back to $FALLBACK_MODEL_ID", e)
         }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback, FALLBACK_MODEL_ID) }
+        return withTimeout(fallbackTimeoutMs) { block(fallback, FALLBACK_MODEL_ID) }
+    }
+
+    private suspend fun <T> runWithFallback(
+        primary: GenerativeModel,
+        fallback: GenerativeModel,
+        primaryTimeoutMs: Long = PRIMARY_TIMEOUT_MS,
+        fallbackTimeoutMs: Long = FALLBACK_TIMEOUT_MS,
+        block: suspend (GenerativeModel, String) -> T
+    ): T {
+        return try {
+            executePrimaryWithFallback(primary, fallback, primaryTimeoutMs, fallbackTimeoutMs, block)
+        } catch (e: TimeoutCancellationException) {
+            throw e
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val msg = e.message.orEmpty()
+            if (!isAuthOrTokenExpiryMessage(msg)) {
+                throw e
+            }
+            val ctx = appContext ?: throw e
+            Log.w(TAG, "Built-in Gemini hit token/App Check error; force-refreshing token and retrying", e)
+            val refreshed = forceRefreshAppCheckToken(ctx)
+            if (refreshed.isFailure) {
+                throw IllegalStateException(
+                    "Built-in Gemini App Check token could not be refreshed (${refreshed.exceptionOrNull()?.localizedMessage ?: msg}). Tap Refresh Token in Models.",
+                    e
+                )
+            }
+            try {
+                executePrimaryWithFallback(primary, fallback, primaryTimeoutMs, fallbackTimeoutMs, block)
+            } catch (retryErr: Exception) {
+                if (retryErr is CancellationException) throw retryErr
+                val retryMsg = retryErr.localizedMessage ?: retryErr.message ?: msg
+                if (isAuthOrTokenExpiryMessage(retryMsg)) {
+                    throw IllegalStateException(
+                        "Built-in Gemini attestation/key rejected after token refresh ($retryMsg). Tap Refresh Token in Models or reopen app.",
+                        retryErr
+                    )
+                }
+                throw retryErr
+            }
+        }
     }
 
     suspend fun planNextStep(
@@ -219,6 +297,61 @@ class GeminiAiClient {
         }
     }
 
+    suspend fun refreshTokenAndTest(): ConnectionTestState {
+        val ctx = appContext
+        if (ctx != null) {
+            val refreshRes = forceRefreshAppCheckToken(ctx)
+            if (refreshRes.isFailure) {
+                return ConnectionTestState.Failure(
+                    "Token refresh failed: ${refreshRes.exceptionOrNull()?.localizedMessage ?: "App Check error"}"
+                )
+            }
+        }
+        return testConnection()
+    }
+
+    suspend fun answerDirectQuestion(
+        question: String,
+        userLanguage: String,
+        onStreamSnippet: (String) -> Unit
+    ): Pair<String, PayloadSnapshot> {
+        val startedMs = System.currentTimeMillis()
+        var usedModel = PRIMARY_MODEL_ID
+        val promptText = "User language: $userLanguage\nRequest: $question"
+
+        val answer = runWithFallback(
+            primary = primaryQuickAnswerModel,
+            fallback = fallbackQuickAnswerModel,
+            primaryTimeoutMs = QUICK_PRIMARY_TIMEOUT_MS,
+            fallbackTimeoutMs = QUICK_FALLBACK_TIMEOUT_MS
+        ) { model, label ->
+            usedModel = label
+            val buffer = StringBuilder()
+            model.generateContentStream(promptText).collect { chunk ->
+                val delta = chunk.text
+                if (!delta.isNullOrEmpty()) {
+                    buffer.append(delta)
+                    onStreamSnippet(buffer.toString())
+                }
+            }
+            buffer.toString().trim()
+        }
+
+        if (answer.isBlank()) {
+            throw IllegalStateException("Built-in Gemini returned an empty response.")
+        }
+
+        val latency = System.currentTimeMillis() - startedMs
+        val snapshot = PayloadSnapshot(
+            requestJson = promptText,
+            rawResponseJson = answer,
+            latencyMs = latency,
+            modelLabel = "Firebase AI Quick ($usedModel)",
+            thumbnailBase64 = null
+        )
+        return answer to snapshot
+    }
+
     suspend fun transcribeAudio(wavBytes: ByteArray): String {
         if (wavBytes.size <= 44) return ""
         return try {
@@ -246,8 +379,10 @@ class GeminiAiClient {
         private const val TAG = "GeminiAiClient"
         private const val PRIMARY_MODEL_ID = "gemini-4-hydrogen"
         private const val FALLBACK_MODEL_ID = "gemini-3.5-flash-lite"
-        private const val PRIMARY_TIMEOUT_MS = 25_000L
-        private const val FALLBACK_TIMEOUT_MS = 35_000L
+        private const val PRIMARY_TIMEOUT_MS = 18_000L
+        private const val FALLBACK_TIMEOUT_MS = 30_000L
+        private const val QUICK_PRIMARY_TIMEOUT_MS = 12_000L
+        private const val QUICK_FALLBACK_TIMEOUT_MS = 24_000L
 
         private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
         private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -255,5 +390,24 @@ class GeminiAiClient {
             "unavailable", "overloaded", "high demand", "resource exhausted",
             "resource_exhausted", "quota", "rate limit", "too many requests", "deadline exceeded"
         )
+        private val AUTH_OR_TOKEN_EXPIRY_PHRASES = listOf(
+            "app check",
+            "appcheck",
+            "api_key_invalid",
+            "api key expired",
+            "api_key_expired",
+            "expired",
+            "unauthenticated",
+            "unauthorized",
+            "permission_denied",
+            "attestation"
+        )
+
+        fun isAuthOrTokenExpiryMessage(message: String?): Boolean {
+            val lower = message.orEmpty().lowercase()
+            if (lower.isBlank()) return false
+            if (Regex("\\b(?:401|403)\\b").containsMatchIn(lower)) return true
+            return AUTH_OR_TOKEN_EXPIRY_PHRASES.any { it in lower }
+        }
     }
 }

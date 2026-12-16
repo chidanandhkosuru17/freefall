@@ -20,12 +20,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
@@ -51,6 +53,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import com.example.ai.ByomHttpClient
 import com.example.model.ConnectionTestState
 import com.example.model.McpServerState
 import com.example.model.ModelProviderConfig
@@ -64,6 +67,9 @@ fun ModelsAndBridgeScreen(
     connectionTests: Map<ProviderType, ConnectionTestState>,
     mcpConfig: Triple<Int, Boolean, String>,
     mcpState: McpServerState,
+    failoverNotice: String? = null,
+    onDismissFailoverNotice: () -> Unit = {},
+    onRefreshBuiltinToken: () -> Unit = {},
     onSelectProvider: (ProviderType) -> Unit,
     onSaveProfile: (ProviderType, String, String, Boolean, String?) -> Unit,
     onClearKey: (ProviderType) -> Unit,
@@ -86,10 +92,52 @@ fun ModelsAndBridgeScreen(
                     color = MaterialTheme.colorScheme.primary
                 )
                 Text(
-                    text = "Use built-in keyless Gemini or connect OpenAI, Claude, OpenRouter, or local Ollama/LM Studio",
+                    text = "Use built-in keyless Gemini (auto-failover enabled) or connect OpenAI, Claude, OpenRouter, or local Ollama",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+            }
+        }
+
+        if (!failoverNotice.isNullOrBlank()) {
+            item {
+                Surface(
+                    modifier = Modifier
+                        .widthIn(max = 720.dp)
+                        .fillMaxWidth()
+                        .testTag("failover_notice_banner"),
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f))
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Warning,
+                            contentDescription = "Auto-failover notice",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = failoverNotice,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = onDismissFailoverNotice,
+                            modifier = Modifier.testTag("dismiss_failover_notice_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Dismiss auto-failover notice",
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        }
+                    }
+                }
             }
         }
 
@@ -105,6 +153,8 @@ fun ModelsAndBridgeScreen(
                     isActive = isActive,
                     testState = testState,
                     onSelect = { onSelectProvider(type) },
+                    onSwitchToBuiltinGemini = { onSelectProvider(ProviderType.BUILTIN_GEMINI) },
+                    onRefreshBuiltinToken = onRefreshBuiltinToken,
                     onSave = { modelId, baseUrl, vision, apiKey ->
                         onSaveProfile(type, modelId, baseUrl, vision, apiKey)
                     },
@@ -135,6 +185,8 @@ private fun ProviderProfileCard(
     isActive: Boolean,
     testState: ConnectionTestState,
     onSelect: () -> Unit,
+    onSwitchToBuiltinGemini: () -> Unit,
+    onRefreshBuiltinToken: () -> Unit,
     onSave: (String, String, Boolean, String?) -> Unit,
     onClearKey: () -> Unit,
     onTest: () -> Unit
@@ -190,7 +242,7 @@ private fun ProviderProfileCard(
                                     color = MaterialTheme.colorScheme.primaryContainer
                                 ) {
                                     Text(
-                                        text = "KEYLESS",
+                                        text = "KEYLESS • NO EXPIRY",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onPrimaryContainer,
                                         modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
@@ -323,7 +375,7 @@ private fun ProviderProfileCard(
                     }
                 } else {
                     Text(
-                        text = "Built-in Gemini routes through Firebase AI Logic with App Check attestation—no API key required.",
+                        text = "Built-in Gemini uses Firebase AI Logic + App Check attestation with no expiring user API key. External providers automatically fail over here if their key expires.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -346,11 +398,28 @@ private fun ProviderProfileCard(
                         Text("Test Connection")
                     }
 
+                    if (type == ProviderType.BUILTIN_GEMINI) {
+                        OutlinedButton(
+                            onClick = onRefreshBuiltinToken,
+                            enabled = testState !is ConnectionTestState.Testing,
+                            modifier = Modifier.heightIn(min = 48.dp).testTag("refresh_builtin_token_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("Refresh Token")
+                        }
+                    }
+
                     when (testState) {
                         is ConnectionTestState.Success -> {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.weight(1f)
                             ) {
                                 Icon(
                                     Icons.Default.CheckCircle,
@@ -366,12 +435,28 @@ private fun ProviderProfileCard(
                             }
                         }
                         is ConnectionTestState.Failure -> {
-                            Text(
-                                text = testState.error,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.error,
-                                modifier = Modifier.weight(1f)
-                            )
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = testState.error,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                                if (type != ProviderType.BUILTIN_GEMINI &&
+                                    ByomHttpClient.isExpiredOrInvalidKeyResponse(null, testState.error)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = onSwitchToBuiltinGemini,
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("switch_to_keyless_gemini_${type.name.lowercase()}")
+                                    ) {
+                                        Text("Use Keyless Gemini")
+                                    }
+                                }
+                            }
                         }
                         else -> Unit
                     }

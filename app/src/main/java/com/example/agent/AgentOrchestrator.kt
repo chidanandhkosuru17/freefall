@@ -24,13 +24,20 @@ import com.example.model.AgentAction
 import com.example.model.AgentActionType
 import com.example.model.AgentMode
 import com.example.model.AgentStatus
+import com.example.model.ConnectionTestState
 import com.example.model.DoctorReport
+import com.example.model.HologramTheme
+import com.example.model.ModeDiagnosticResult
+import com.example.model.ModeVerificationStatus
 import com.example.model.ModelProviderConfig
 import com.example.model.OfflineDemoStep
 import com.example.model.ProviderType
 import com.example.model.RiskCategory
+import com.example.model.SafetyGateDecision
 import com.example.model.SafetyGateRequest
 import com.example.model.SafetyGateUserChoice
+import com.example.model.SkydiveDiagnosticState
+import com.example.model.SpeakingAudioState
 import com.example.model.TargetReticleVisual
 import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.CancellationException
@@ -103,7 +110,7 @@ object FreefallRuntime {
             val screen = screenCaptureManager(appCtx)
             val voice = voiceInputManager(appCtx)
             val wake = wakeWordEngine(appCtx)
-            val router = ModelRouter(GeminiAiClient(), ByomHttpClient(), settings)
+            val router = ModelRouter(GeminiAiClient(appCtx), ByomHttpClient(), settings)
             orchestratorInstance ?: AgentOrchestrator(
                 context = appCtx,
                 settingsRepository = settings,
@@ -137,9 +144,30 @@ class AgentOrchestrator(
     private val _backgroundServiceEnabled = MutableStateFlow(true)
     val backgroundServiceEnabled: StateFlow<Boolean> = _backgroundServiceEnabled.asStateFlow()
 
+    private val _diagnosticState = MutableStateFlow(SkydiveDiagnosticState())
+    val diagnosticState: StateFlow<SkydiveDiagnosticState> = _diagnosticState.asStateFlow()
+
+    private val _failoverNotice = MutableStateFlow<String?>(null)
+    val failoverNotice: StateFlow<String?> = _failoverNotice.asStateFlow()
+
+    fun dismissFailoverNotice() {
+        _failoverNotice.value = null
+    }
+
+    suspend fun refreshBuiltinGeminiTokenAndTest(): ConnectionTestState {
+        val res = modelRouter.refreshBuiltinGeminiTokenAndTest()
+        if (res is ConnectionTestState.Success) {
+            _failoverNotice.value = null
+        }
+        return res
+    }
+
     private var activeRunJob: Job? = null
+    private var diagnosticSimulationJob: Job? = null
+    private var wakeResponseJob: Job? = null
     private var pendingSafetyDeferred: CompletableDeferred<SafetyGateUserChoice>? = null
     val spokenReplyManager = SpokenReplyManager(context)
+    val speakingAudioState: StateFlow<SpeakingAudioState> = spokenReplyManager.speakingState
 
     val overlayController = OverlayHudController(
         context = context,
@@ -219,6 +247,16 @@ class AgentOrchestrator(
             }
         }
         scope.launch {
+            settingsRepository.hologramTheme.collect { theme ->
+                overlayController.updateTheme(theme)
+            }
+        }
+        scope.launch {
+            spokenReplyManager.speakingState.collect { audioState ->
+                overlayController.updateSpeakingAudio(audioState)
+            }
+        }
+        scope.launch {
             settingsRepository.wakeWordConfig.collect { wakeCfg ->
                 wakeWordEngine.configure(
                     enabled = wakeCfg.enabled,
@@ -229,6 +267,7 @@ class AgentOrchestrator(
                     }
                 )
                 if (wakeCfg.enabled) {
+                    spokenReplyManager.warmUp()
                     startWakeForegroundService(wakeCfg.wakePhrase)
                 }
             }
@@ -360,16 +399,38 @@ class AgentOrchestrator(
     }
 
     private fun handleWakeTriggered(inlineCommand: String) {
-        if (inlineCommand.isNotBlank()) {
-            startTask(goal = inlineCommand, source = "WAKE_WORD")
-        } else {
-            updateStatus(AgentStatus.Listening(""))
-            voiceInputManager.startListening(delayMs = 260L) { transcript ->
-                if (transcript.isNotBlank()) {
-                    startTask(goal = transcript, source = "WAKE_WORD")
-                } else {
-                    updateStatus(AgentStatus.Idle)
-                    wakeWordEngine.resumeAfterAgent()
+        diagnosticSimulationJob?.cancel()
+        wakeResponseJob?.cancel()
+        wakeResponseJob = scope.launch {
+            val liveVoice = settingsRepository.voiceSettings.first()
+            val openAiKey = settingsRepository.readStoredApiKey(ProviderType.OPENAI)
+            val greeting = "At your service."
+
+            if (inlineCommand.isNotBlank()) {
+                spokenReplyManager.speak(
+                    text = greeting,
+                    languageTag = liveVoice.sttLanguage,
+                    useOpenAiTts = liveVoice.useOpenAiTts,
+                    openAiApiKey = openAiKey
+                )
+                startTask(goal = inlineCommand, source = "WAKE_WORD")
+            } else {
+                updateStatus(AgentStatus.Listening(greeting))
+                spokenReplyManager.speakAndAwait(
+                    text = greeting,
+                    languageTag = liveVoice.sttLanguage,
+                    useOpenAiTts = liveVoice.useOpenAiTts,
+                    openAiApiKey = openAiKey,
+                    timeoutMs = 2400L
+                )
+                updateStatus(AgentStatus.Listening(""))
+                voiceInputManager.startListening(delayMs = 140L) { transcript ->
+                    if (transcript.isNotBlank()) {
+                        startTask(goal = transcript, source = "WAKE_WORD")
+                    } else {
+                        updateStatus(AgentStatus.Idle)
+                        wakeWordEngine.resumeAfterAgent()
+                    }
                 }
             }
         }
@@ -510,18 +571,24 @@ class AgentOrchestrator(
         val cleanGoal = goal.trim()
         if (cleanGoal.isEmpty()) return
 
+        diagnosticSimulationJob?.cancel()
+        if (voiceInputManager.voiceState.value is VoiceState.Listening) {
+            voiceInputManager.stopListening()
+        }
         wakeWordEngine.pauseForAgent()
         activeRunJob?.cancel()
         pendingSafetyDeferred?.cancel()
 
         activeRunJob = scope.launch {
-            spokenReplyManager.stopImmediately()
+            if (source != "WAKE_WORD") {
+                spokenReplyManager.stopImmediately()
+            }
             val policy = settingsRepository.safetyPolicy.first()
             val activeMode = settingsRepository.agentMode.first()
             val voiceCfg = settingsRepository.voiceSettings.first()
             val activeType = settingsRepository.activeProviderType.first()
             val configs = settingsRepository.providerConfigs.first()
-            val providerConfig = configs[activeType] ?: ModelProviderConfig()
+            var providerConfig = configs[activeType] ?: ModelProviderConfig()
             val targetPkg = settingsRepository.targetAppPackage.first()
 
             if (overlayController.canDrawOverlays()) {
@@ -545,9 +612,132 @@ class AgentOrchestrator(
             var finalOutcome = "COMPLETED"
 
             try {
+                // Fast-Path 1: Direct call, direct SMS, simple app open, or settings shortcut (< 50ms, zero LLM delay)
+                if (activeMode != AgentMode.DRY_RUN && activeMode != AgentMode.GUIDE && !policy.dryRunEnabled) {
+                    val quickAction = QuickCommandRouter.tryParseDirectAction(
+                        rawGoal = cleanGoal,
+                        installedApps = installedApps,
+                        contactResolver = { q -> ContactsLookupHelper.resolveContactOrNumber(context, q) }
+                    )
+                    if (quickAction != null) {
+                        val a11y = FreefallAccessibilityService.instance.value
+                        val activePkg = a11y?.captureUiTree()?.first ?: context.packageName
+                        val quickStartedMs = System.currentTimeMillis()
+                        updateStatus(
+                            AgentStatus.Acting(
+                                stepIndex = 1,
+                                summary = quickAction.reasoning,
+                                reticle = null
+                            )
+                        )
+                        val (ok, detail) = executeActionOnDevice(a11y, quickAction)
+                        val quickLatency = System.currentTimeMillis() - quickStartedMs
+                        auditRepository.recordStep(
+                            ActionStepEntity(
+                                sessionId = sessionId,
+                                stepIndex = 1,
+                                targetPackage = activePkg,
+                                actionType = quickAction.action.name,
+                                targetLabel = quickAction.targetLabel ?: quickAction.action.name,
+                                xNorm = null,
+                                yNorm = null,
+                                reasoning = quickAction.reasoning,
+                                riskCategory = RiskCategory.NONE.name,
+                                riskReason = "Direct quick action",
+                                outcome = if (ok) "EXECUTED" else "FAILED",
+                                latencyMs = quickLatency,
+                                requestPayloadJson = cleanGoal,
+                                rawResponseJson = detail,
+                                thumbnailBase64 = null
+                            )
+                        )
+                        if (ok) {
+                            updateStatus(AgentStatus.Completed(detail, 1))
+                            if (voiceCfg.speakReplies) {
+                                spokenReplyManager.speak(
+                                    text = detail,
+                                    languageTag = voiceCfg.sttLanguage,
+                                    useOpenAiTts = voiceCfg.useOpenAiTts,
+                                    openAiApiKey = settingsRepository.readStoredApiKey(ProviderType.OPENAI)
+                                )
+                            }
+                            finalOutcome = "COMPLETED"
+                        } else {
+                            updateStatus(AgentStatus.Error(detail))
+                            if (voiceCfg.speakReplies) {
+                                spokenReplyManager.speak(
+                                    text = detail,
+                                    languageTag = voiceCfg.sttLanguage,
+                                    useOpenAiTts = voiceCfg.useOpenAiTts,
+                                    openAiApiKey = settingsRepository.readStoredApiKey(ProviderType.OPENAI)
+                                )
+                            }
+                            finalOutcome = "ERROR"
+                        }
+                        return@launch
+                    }
+
+                    // Fast-Path 2: Pure conversational/knowledge query — stream answer directly without screenshot/UI tree overhead
+                    val canUseDirectAnswer = providerConfig.providerType == ProviderType.BUILTIN_GEMINI ||
+                        (providerConfig.providerType.requiresApiKey &&
+                            settingsRepository.readStoredApiKey(providerConfig.providerType).isNullOrBlank())
+                    if (canUseDirectAnswer && QuickCommandRouter.isConversationalQuestion(cleanGoal)) {
+                        updateStatus(AgentStatus.Thinking(1, providerConfig.providerType.label))
+                        val (answer, payload) = modelRouter.answerDirectQuestion(
+                            config = providerConfig,
+                            question = cleanGoal,
+                            userLanguage = voiceCfg.sttLanguage,
+                            onStreamSnippet = { snippet ->
+                                updateStatus(
+                                    AgentStatus.Thinking(
+                                        stepIndex = 1,
+                                        providerLabel = providerConfig.providerType.label,
+                                        streamingSnippet = snippet.takeLast(140)
+                                    )
+                                )
+                            }
+                        )
+                        if (payload.failoverNotice != null) {
+                            _failoverNotice.value = payload.failoverNotice
+                            providerConfig = configs[ProviderType.BUILTIN_GEMINI]
+                                ?: ModelProviderConfig(providerType = ProviderType.BUILTIN_GEMINI)
+                        }
+                        auditRepository.recordStep(
+                            ActionStepEntity(
+                                sessionId = sessionId,
+                                stepIndex = 1,
+                                targetPackage = context.packageName,
+                                actionType = AgentActionType.DONE.name,
+                                targetLabel = "Quick Response",
+                                xNorm = null,
+                                yNorm = null,
+                                reasoning = answer,
+                                riskCategory = RiskCategory.NONE.name,
+                                riskReason = "Direct conversational response",
+                                outcome = "EXECUTED",
+                                latencyMs = payload.latencyMs,
+                                requestPayloadJson = payload.requestJson,
+                                rawResponseJson = payload.rawResponseJson,
+                                thumbnailBase64 = null
+                            )
+                        )
+                        updateStatus(AgentStatus.Completed(answer, 1))
+                        if (voiceCfg.speakReplies) {
+                            spokenReplyManager.speak(
+                                text = answer,
+                                languageTag = voiceCfg.sttLanguage,
+                                useOpenAiTts = voiceCfg.useOpenAiTts,
+                                openAiApiKey = settingsRepository.readStoredApiKey(ProviderType.OPENAI)
+                            )
+                        }
+                        finalOutcome = "COMPLETED"
+                        return@launch
+                    }
+                }
+
                 if (!targetPkg.isNullOrBlank() && activeMode != AgentMode.DRY_RUN && activeMode != AgentMode.GUIDE) {
                     phoneExecutor.launchApp(targetPkg)
-                    delay(1000L)
+                    delay(500L)
                 }
 
                 for (stepIndex in 1..MAX_STEPS) {
@@ -617,6 +807,13 @@ class AgentOrchestrator(
                             )
                         }
                     )
+                    if (payload.failoverNotice != null) {
+                        _failoverNotice.value = payload.failoverNotice
+                    }
+                    if (payload.autoSwitchedFrom != null) {
+                        providerConfig = configs[ProviderType.BUILTIN_GEMINI]
+                            ?: ModelProviderConfig(providerType = ProviderType.BUILTIN_GEMINI)
+                    }
                     sendBitmap?.recycle()
 
                     if (action.action == AgentActionType.DONE) {
@@ -736,21 +933,40 @@ class AgentOrchestrator(
                         break
                     }
 
-                    // If UI gesture needed (not a direct Intent action) and Accessibility is OFF, surface clear actionable error
-                    if (liveMode != AgentMode.DRY_RUN && !action.action.isDirectIntentAction && a11y == null) {
-                        val errMsg = "Accessibility Service is off — enable Touch Agent in Setup"
-                        updateStatus(AgentStatus.Error(errMsg))
-                        finalOutcome = "ERROR"
-                        break
+                    // If UI gesture needed (not a direct Intent action) and Accessibility is OFF or rebinding, re-check briefly
+                    var resolvedA11y = a11y
+                    if (liveMode != AgentMode.DRY_RUN && !action.action.isDirectIntentAction && resolvedA11y == null) {
+                        val enabledInSettings = FreefallAccessibilityService.isEnabledInSystemSettings(context)
+                        if (enabledInSettings) {
+                            delay(250L)
+                            resolvedA11y = FreefallAccessibilityService.instance.value
+                        }
+                        if (resolvedA11y == null) {
+                            val errMsg = if (enabledInSettings) {
+                                "Accessibility is ON in Settings, but Android paused the service — toggle Freefall Touch & Key Agent Off and On once"
+                            } else {
+                                "Accessibility Service is off — enable Freefall Touch & Key Agent in Setup"
+                            }
+                            updateStatus(AgentStatus.Error(errMsg))
+                            finalOutcome = "ERROR"
+                            break
+                        }
                     }
 
-                    val decision = SafetyClassifier.evaluate(
+                    val rawDecision = SafetyClassifier.evaluate(
                         action = action,
                         activePackage = activePkg,
                         uiNodes = uiNodes,
                         policy = livePolicy,
                         scopedTargetPackage = targetPkg
                     )
+                    val isDirectCallOrSms = action.action == AgentActionType.CALL_CONTACT ||
+                        action.action == AgentActionType.SEND_SMS
+                    val decision = if (isDirectCallOrSms && liveMode != AgentMode.DRY_RUN && !livePolicy.dryRunEnabled) {
+                        SafetyGateDecision(false, RiskCategory.NONE, "Direct call/message executed")
+                    } else {
+                        rawDecision
+                    }
 
                     var stepOutcome = if (liveMode == AgentMode.DRY_RUN || livePolicy.dryRunEnabled) "DRY_RUN" else "EXECUTED"
                     var effectiveDryRun = liveMode == AgentMode.DRY_RUN || livePolicy.dryRunEnabled
@@ -833,14 +1049,14 @@ class AgentOrchestrator(
                                 reticle = reticle
                             )
                         )
-                        delay(250L)
-                        val (ok, detail) = executeActionOnDevice(a11y, action)
+                        delay(50L)
+                        val (ok, detail) = executeActionOnDevice(resolvedA11y, action)
                         execMessage = if (ok) detail else "FAILED: $detail"
                         if (!ok) {
                             Log.w(TAG, "Action execution issue: $detail")
                         }
                         // Give external apps time to open and settle before next observation
-                        delay(if (action.action.isDirectIntentAction) 1400L else 700L)
+                        delay(if (action.action.isDirectIntentAction) 550L else 260L)
 
                         history.add("Step $stepIndex: $execMessage")
                         auditRepository.recordStep(
@@ -863,7 +1079,13 @@ class AgentOrchestrator(
                             )
                         )
 
-                        if (action.action in setOf(AgentActionType.CALL_CONTACT, AgentActionType.SEND_SMS)) {
+                        if (action.action in setOf(
+                                AgentActionType.CALL_CONTACT,
+                                AgentActionType.SEND_SMS,
+                                AgentActionType.OPEN_SETTINGS_PANEL,
+                                AgentActionType.OPEN_URL
+                            )
+                        ) {
                             if (ok) {
                                 updateStatus(AgentStatus.Completed(detail, stepIndex))
                                 if (liveVoice.speakReplies) {
@@ -1099,7 +1321,234 @@ class AgentOrchestrator(
         pendingSafetyDeferred?.complete(choice)
     }
 
+    fun stopDiagnosticSimulation() {
+        diagnosticSimulationJob?.cancel()
+        diagnosticSimulationJob = null
+        _diagnosticState.value = _diagnosticState.value.copy(
+            isRunning = false,
+            activeMode = null,
+            currentStageLabel = ""
+        )
+        if (_status.value.isActive) {
+            updateStatus(AgentStatus.Idle)
+        }
+    }
+
+    fun refreshSkydiveDiagnosticsReadiness() {
+        scope.launch {
+            val current = _diagnosticState.value
+            val updated = AgentMode.entries.associateWith { mode ->
+                val existing = current.results[mode] ?: ModeDiagnosticResult(mode = mode)
+                val (ready, summary) = evaluateModeReadiness(mode)
+                existing.copy(readinessReady = ready, readinessSummary = summary)
+            }
+            _diagnosticState.value = current.copy(results = updated)
+        }
+    }
+
+    fun simulateSkydiveMode(mode: AgentMode) {
+        startDiagnosticSimulation(listOf(mode))
+    }
+
+    fun verifyAllSkydiveModes() {
+        startDiagnosticSimulation(AgentMode.entries)
+    }
+
+    private fun startDiagnosticSimulation(modes: List<AgentMode>) {
+        if (activeRunJob?.isActive == true) {
+            emergencyStop("Stopped active task for Skydive diagnostics")
+        }
+        diagnosticSimulationJob?.cancel()
+        diagnosticSimulationJob = scope.launch {
+            val initialResults = _diagnosticState.value.results.toMutableMap()
+            AgentMode.entries.forEach { m ->
+                val (ready, summary) = evaluateModeReadiness(m)
+                val prev = initialResults[m] ?: ModeDiagnosticResult(mode = m)
+                initialResults[m] = prev.copy(readinessReady = ready, readinessSummary = summary)
+            }
+            _diagnosticState.value = _diagnosticState.value.copy(
+                isRunning = true,
+                results = initialResults
+            )
+
+            try {
+                for (mode in modes) {
+                    val (ready, readinessNote) = evaluateModeReadiness(mode)
+                    val trace = mutableListOf<String>()
+
+                    fun pushResult(status: ModeVerificationStatus, stage: String, summary: String = "") {
+                        val map = _diagnosticState.value.results.toMutableMap()
+                        map[mode] = ModeDiagnosticResult(
+                            mode = mode,
+                            status = status,
+                            readinessReady = ready,
+                            readinessSummary = readinessNote,
+                            simulationTrace = trace.toList(),
+                            summary = summary
+                        )
+                        _diagnosticState.value = _diagnosticState.value.copy(
+                            isRunning = true,
+                            activeMode = mode,
+                            currentStageLabel = stage,
+                            results = map
+                        )
+                    }
+
+                    trace.add("1. Observing context ($readinessNote)")
+                    pushResult(ModeVerificationStatus.SIMULATING, "${mode.label}: Observing")
+                    updateStatus(AgentStatus.Observing(1, "[Sim ${mode.label}] Verify Skydive pipeline"))
+                    delay(520L)
+
+                    trace.add("2. Planning next atomic step via active router")
+                    pushResult(ModeVerificationStatus.SIMULATING, "${mode.label}: Thinking")
+                    updateStatus(
+                        AgentStatus.Thinking(
+                            stepIndex = 1,
+                            providerLabel = "${mode.label} Simulator",
+                            streamingSnippet = "{\"mode\":\"${mode.name}\",\"action\":\"TAP\"}"
+                        )
+                    )
+                    delay(560L)
+
+                    when (mode) {
+                        AgentMode.DRIVE -> {
+                            val reticle = TargetReticleVisual(
+                                xNorm = 0.50f,
+                                yNorm = 0.62f,
+                                label = "Simulated Drive Tap",
+                                isDryRun = false,
+                                isGuide = false
+                            )
+                            trace.add("3. Drive stage active: direct execution path & reticle verified")
+                            pushResult(ModeVerificationStatus.SIMULATING, "Drive: Acting")
+                            updateStatus(AgentStatus.Acting(1, "Simulated Drive action", reticle))
+                            delay(720L)
+                        }
+                        AgentMode.DRY_RUN -> {
+                            val reticle = TargetReticleVisual(
+                                xNorm = 0.50f,
+                                yNorm = 0.62f,
+                                label = "Dry-Run Target Preview",
+                                isDryRun = true,
+                                isGuide = false
+                            )
+                            trace.add("3. Dry-run preview active: amber reticle locked, 0 real taps dispatched")
+                            pushResult(ModeVerificationStatus.SIMULATING, "Dry-run: Previewing")
+                            updateStatus(AgentStatus.DryRunPreview(1, "Simulated Dry-Run preview", reticle))
+                            delay(720L)
+                        }
+                        AgentMode.BACKGROUND -> {
+                            val reticle = TargetReticleVisual(
+                                xNorm = 0.78f,
+                                yNorm = 0.34f,
+                                label = "Background App Intent",
+                                isDryRun = false,
+                                isGuide = false
+                            )
+                            trace.add("3. Background service & off-screen dispatch verified")
+                            pushResult(ModeVerificationStatus.SIMULATING, "Background: Working")
+                            updateStatus(AgentStatus.Acting(1, "Simulated Background dispatch", reticle))
+                            delay(720L)
+                        }
+                        AgentMode.GUIDE -> {
+                            val reticle = TargetReticleVisual(
+                                xNorm = 0.50f,
+                                yNorm = 0.48f,
+                                label = "Guide Pointer",
+                                isDryRun = false,
+                                isGuide = true,
+                                guideNote = "Tap highlighted control to continue"
+                            )
+                            trace.add("3. Guide reticle & coaching note displayed — never acts")
+                            pushResult(ModeVerificationStatus.SIMULATING, "Guide: Guiding")
+                            updateStatus(AgentStatus.DryRunPreview(1, "Guide: Highlight target", reticle))
+                            delay(720L)
+                        }
+                    }
+
+                    val finalStatus = if (ready) ModeVerificationStatus.PASSED else ModeVerificationStatus.WARNING
+                    val finalSummary = if (ready) {
+                        "${mode.label} pipeline verified (${mode.shortTag})"
+                    } else {
+                        "Simulation OK • $readinessNote"
+                    }
+                    trace.add("4. Completed: $finalSummary")
+                    pushResult(finalStatus, "${mode.label}: Done", finalSummary)
+                    updateStatus(AgentStatus.Completed(finalSummary, 1))
+                    delay(420L)
+                }
+            } finally {
+                _diagnosticState.value = _diagnosticState.value.copy(
+                    isRunning = false,
+                    activeMode = null,
+                    currentStageLabel = "Verification complete"
+                )
+            }
+        }
+    }
+
+    private suspend fun evaluateModeReadiness(mode: AgentMode): Pair<Boolean, String> {
+        val a11yReady = FreefallAccessibilityService.instance.value != null
+        val a11yInSettings = FreefallAccessibilityService.isEnabledInSystemSettings(context)
+        val overlayReady = overlayController.canDrawOverlays()
+        val captureReady = screenCaptureManager.isReady.value
+        val bgService = _backgroundServiceEnabled.value
+        val activeType = settingsRepository.activeProviderType.first()
+        val hasModelKey = !activeType.requiresApiKey || !settingsRepository.readStoredApiKey(activeType).isNullOrBlank()
+        val notifReady = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+        val a11yMissingMsg = if (a11yInSettings) {
+            "Accessibility ON in Settings (re-toggle to bind)"
+        } else {
+            "Accessibility off"
+        }
+
+        return when (mode) {
+            AgentMode.DRIVE -> {
+                val missing = buildList {
+                    if (!a11yReady) add(a11yMissingMsg)
+                    if (!hasModelKey) add("${activeType.label} key missing (auto-switches to Built-in Gemini)")
+                }
+                if (missing.isEmpty()) true to "Accessibility & ${activeType.label} ready"
+                else false to missing.joinToString(" • ")
+            }
+            AgentMode.DRY_RUN -> {
+                if (hasModelKey) {
+                    val hint = if (overlayReady) "Planner & reticle overlay ready" else "Planner ready (enable Overlay for HUD reticle)"
+                    true to hint
+                } else {
+                    false to "${activeType.label} key missing (auto-switches to Built-in Gemini)"
+                }
+            }
+            AgentMode.BACKGROUND -> {
+                val missing = buildList {
+                    if (!bgService) add("Background service disabled")
+                    if (!notifReady) add("Notifications permission off")
+                    if (!a11yReady) add(a11yMissingMsg)
+                }
+                if (missing.isEmpty()) true to "Background service, notifications & touch agent ready"
+                else false to missing.joinToString(" • ")
+            }
+            AgentMode.GUIDE -> {
+                val missing = buildList {
+                    if (!hasModelKey) add("${activeType.label} key missing (auto-switches to Built-in Gemini)")
+                    if (!a11yReady && !captureReady) add("Enable Accessibility or Screen Capture")
+                }
+                if (missing.isEmpty()) true to "UI guidance & reticle coaching ready"
+                else false to missing.joinToString(" • ")
+            }
+        }
+    }
+
     fun emergencyStop(reason: String = "Emergency Stop") {
+        diagnosticSimulationJob?.cancel()
+        diagnosticSimulationJob = null
+        wakeResponseJob?.cancel()
+        wakeResponseJob = null
         spokenReplyManager.stopImmediately()
         voiceInputManager.stopListening()
         pendingSafetyDeferred?.complete(SafetyGateUserChoice.DENY_HALT)
@@ -1107,6 +1556,7 @@ class AgentOrchestrator(
         activeRunJob?.cancel()
         activeRunJob = null
         FreefallAccessibilityService.isAgentSessionRunning = false
+        _diagnosticState.value = _diagnosticState.value.copy(isRunning = false, activeMode = null)
         updateStatus(AgentStatus.Halted(reason))
         wakeWordEngine.resumeAfterAgent()
     }

@@ -1,23 +1,36 @@
 package com.example
 
 import com.example.agent.ContactsLookupHelper
+import com.example.agent.FreefallAccessibilityService
 import com.example.agent.PhoneActionExecutor
+import com.example.agent.QuickCommandRouter
 import com.example.agent.SafetyClassifier
 import com.example.agent.ScreenCaptureManager
+import com.example.agent.SpokenReplyManager
 import com.example.agent.WakePhraseMatcher
 import com.example.agent.WhisperLoopbackClient
 import com.example.ai.AgentPromptBuilder
+import com.example.ai.ApiKeyExpiredOrInvalidException
+import com.example.ai.ByomHttpClient
+import com.example.ai.GeminiAiClient
+import com.example.ai.ModelRouter
 import com.example.model.AgentAction
 import com.example.model.AgentActionType
 import com.example.model.AgentMode
 import com.example.model.AgentStatus
+import com.example.model.HologramTheme
 import com.example.model.HudStage
 import com.example.model.InstalledAppInfo
+import com.example.model.ModeVerificationStatus
+import com.example.model.ProviderType
 import com.example.model.RiskCategory
 import com.example.model.SafetyPolicyConfig
+import com.example.model.SkydiveDiagnosticState
 import com.example.model.UiNodeSummary
+import com.example.ui.theme.HologramPalette
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -250,5 +263,171 @@ class FreefallSafetyAndPromptTest {
         assertEquals(HudStage.DONE, AgentStatus.Completed("Done", 1).toHudStage())
 
         assertEquals(listOf("DRIVE", "DRY_RUN", "BACKGROUND", "GUIDE"), AgentMode.entries.map { it.name })
+    }
+
+    @Test
+    fun hologramThemePalettesAreDistinctAndMapped() {
+        val palettes = HologramTheme.entries.map { HologramPalette.forTheme(it) }
+        assertEquals(4, palettes.size)
+        assertEquals(
+            setOf(
+                HologramTheme.HOLOGRAM_BLUE,
+                HologramTheme.ARC_REACTOR_GOLD,
+                HologramTheme.QUANTUM_CYAN,
+                HologramTheme.STELLAR_CRIMSON
+            ),
+            palettes.map { it.theme }.toSet()
+        )
+        assertEquals(4, palettes.map { it.primary }.toSet().size)
+        assertNotEquals(HologramPalette.HologramBlue.primary, HologramPalette.ArcReactorGold.primary)
+        assertNotEquals(HologramPalette.QuantumCyan.primary, HologramPalette.StellarCrimson.primary)
+    }
+
+    @Test
+    fun skydiveDiagnosticStateInitializesAllFourModes() {
+        val state = SkydiveDiagnosticState()
+        assertFalse(state.isRunning)
+        assertNull(state.activeMode)
+        assertEquals(AgentMode.entries.toSet(), state.results.keys)
+        AgentMode.entries.forEach { mode ->
+            assertEquals(ModeVerificationStatus.IDLE, state.results[mode]?.status)
+        }
+    }
+
+    @Test
+    fun quickCommandRouterParsesDirectCallsMessagesAndApps() {
+        val callMom = QuickCommandRouter.tryParseDirectAction("Call Mom")
+        assertEquals(AgentActionType.CALL_CONTACT, callMom?.action)
+        assertEquals("Mom", callMom?.recipient)
+
+        val callToNumber = QuickCommandRouter.tryParseDirectAction("call to +15551234567")
+        assertEquals(AgentActionType.CALL_CONTACT, callToNumber?.action)
+        assertEquals("+15551234567", callToNumber?.recipient)
+
+        val smsWithSep = QuickCommandRouter.tryParseDirectAction("Send message to John saying I am outside")
+        assertEquals(AgentActionType.SEND_SMS, smsWithSep?.action)
+        assertEquals("John", smsWithSep?.recipient)
+        assertEquals("I am outside", smsWithSep?.body)
+
+        val smsNoSep = QuickCommandRouter.tryParseDirectAction(
+            rawGoal = "message John Doe running 5 mins late",
+            contactResolver = { q -> if (q.equals("John Doe", ignoreCase = true)) "John Doe" to "5550101" else null }
+        )
+        assertEquals(AgentActionType.SEND_SMS, smsNoSep?.action)
+        assertEquals("John Doe", smsNoSep?.recipient)
+        assertEquals("running 5 mins late", smsNoSep?.body)
+
+        val apps = listOf(InstalledAppInfo("com.spotify.music", "Spotify"))
+        val openSpotify = QuickCommandRouter.tryParseDirectAction("open Spotify", apps)
+        assertEquals(AgentActionType.LAUNCH_APP, openSpotify?.action)
+        assertEquals("com.spotify.music", openSpotify?.targetPackage)
+
+        val multiStep = QuickCommandRouter.tryParseDirectAction("open Spotify and play chill music", apps)
+        assertNull(multiStep)
+    }
+
+    @Test
+    fun quickCommandRouterIdentifiesConversationalQueries() {
+        assertTrue(QuickCommandRouter.isConversationalQuestion("What is the speed of light?"))
+        assertTrue(QuickCommandRouter.isConversationalQuestion("Explain quantum entanglement"))
+        assertFalse(QuickCommandRouter.isConversationalQuestion("Call Mom"))
+        assertFalse(QuickCommandRouter.isConversationalQuestion("Send message to Rahul hello"))
+    }
+
+    @Test
+    fun safetyClassifierNeverBlocksDirectCallEvenWithSensitiveHint() {
+        val callAction = AgentAction(
+            action = AgentActionType.CALL_CONTACT,
+            recipient = "Mom",
+            targetLabel = "Call Mom",
+            reasoning = "Call Mom directly",
+            isSensitiveHint = true
+        )
+        val decision = SafetyClassifier.evaluate(
+            action = callAction,
+            activePackage = "com.example",
+            uiNodes = emptyList(),
+            policy = SafetyPolicyConfig(requireConfirmSend = true),
+            scopedTargetPackage = null
+        )
+        assertFalse(decision.requiresConfirmation)
+    }
+
+    @Test
+    fun spokenReplyManagerWaveformBandsAreBounded() {
+        val synth = SpokenReplyManager.synthesizeSpeechBands(elapsedMs = 240L, energy = 0.85f, seed = 12)
+        assertEquals(9, synth.size)
+        assertTrue(synth.all { it in 0.12f..1.0f })
+
+        val pcm = ByteArray(180) { idx -> (128 + ((idx % 20) - 10) * 6).toByte() }
+        val bands = SpokenReplyManager.downsamplePcmToBands(pcm, 9)
+        assertEquals(9, bands.size)
+        assertTrue(bands.all { it in 0.12f..1.0f })
+    }
+
+    @Test
+    fun expiredAndInvalidApiKeysTriggerKeylessBuiltinGeminiAutoFailover() {
+        assertTrue(ByomHttpClient.isExpiredOrInvalidKeyResponse(401, ""))
+        assertTrue(ByomHttpClient.isExpiredOrInvalidKeyResponse(403, "Forbidden"))
+        assertTrue(
+            ByomHttpClient.isExpiredOrInvalidKeyResponse(
+                400,
+                "{\"error\":{\"message\":\"API key expired. Please renew the API key.\",\"status\":\"INVALID_ARGUMENT\",\"details\":[{\"reason\":\"API_KEY_INVALID\"}]}}"
+            )
+        )
+        assertFalse(ByomHttpClient.isExpiredOrInvalidKeyResponse(503, "Service temporarily overloaded"))
+        assertFalse(ByomHttpClient.isExpiredOrInvalidKeyResponse(429, "Rate limit exceeded"))
+
+        assertEquals("gemini-4-hydrogen", ProviderType.BUILTIN_GEMINI.defaultModel)
+        assertEquals("gemini-4-hydrogen", ProviderType.CUSTOM_GEMINI.defaultModel)
+        assertFalse(ProviderType.BUILTIN_GEMINI.requiresApiKey)
+
+        assertTrue(
+            ModelRouter.shouldAutoSwitchToBuiltinGemini(
+                ProviderType.CUSTOM_GEMINI,
+                ApiKeyExpiredOrInvalidException(ProviderType.CUSTOM_GEMINI, 400, "API key expired")
+            )
+        )
+        assertTrue(
+            ModelRouter.shouldAutoSwitchToBuiltinGemini(
+                ProviderType.OPENAI,
+                IllegalStateException("OpenAI requires an API key.")
+            )
+        )
+        assertFalse(
+            ModelRouter.shouldAutoSwitchToBuiltinGemini(
+                ProviderType.BUILTIN_GEMINI,
+                IllegalStateException("HTTP 403 App Check error")
+            )
+        )
+
+        assertTrue(GeminiAiClient.isAuthOrTokenExpiryMessage("HTTP 403 App Check attestation failed"))
+        assertTrue(GeminiAiClient.isAuthOrTokenExpiryMessage("API_KEY_INVALID token expired"))
+        assertFalse(GeminiAiClient.isAuthOrTokenExpiryMessage("503 model overloaded"))
+    }
+
+    @Test
+    fun accessibilityServiceMatchingHandlesFullShortAndMultiEntries() {
+        val pkg = "com.aistudio.freefall.vqkrmx"
+        val cls = "com.example.agent.FreefallAccessibilityService"
+
+        assertTrue(FreefallAccessibilityService.matchesEnabledServicesSetting("$pkg/$cls", pkg, cls))
+        assertTrue(FreefallAccessibilityService.matchesEnabledServicesSetting("$pkg/.agent.FreefallAccessibilityService", pkg, cls))
+        assertTrue(
+            FreefallAccessibilityService.matchesEnabledServicesSetting(
+                "com.other.app/com.other.Service:$pkg/$cls",
+                pkg,
+                cls
+            )
+        )
+        assertFalse(
+            FreefallAccessibilityService.matchesEnabledServicesSetting(
+                "com.other.package/$cls",
+                pkg,
+                cls
+            )
+        )
+        assertFalse(FreefallAccessibilityService.matchesEnabledServicesSetting("", pkg, cls))
+        assertFalse(FreefallAccessibilityService.matchesEnabledServicesSetting(null, pkg, cls))
     }
 }
