@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="daylight_bg">#FFF4F7FA</color>
+    <color name="studio_white">#FFFFFFFF</color>
+    <color name="emerald_accent">#FF059669</color>
+    <color name="studio_cobalt">#FF2563EB</color>
+    <color name="amber_caution">#FFD97706</color>
+    <color name="crimson_signal">#FFDC2626</color>
+</resources>

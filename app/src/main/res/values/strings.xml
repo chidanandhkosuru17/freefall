@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">Freefall</string>
+    <string name="accessibility_service_label">Freefall Touch &amp; Key Agent</string>
+    <string name="accessibility_service_description">Allows Freefall to inspect interactive screen elements, dispatch taps, swipes, and text input on your command, and intercept double Volume-Down presses as a hardware emergency stop.</string>
+    <string name="notification_channel_agent">Freefall Agent Runtime</string>
+    <string name="notification_channel_agent_desc">Persistent controls and status for active Freefall voice-and-screen sessions</string>
+    <string name="notification_agent_title">Freefall Agent Active</string>
+    <string name="notification_stop_action">Emergency Stop</string>
+</resources>
