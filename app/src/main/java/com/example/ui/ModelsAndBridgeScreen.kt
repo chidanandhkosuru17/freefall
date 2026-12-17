@@ -68,8 +68,12 @@ fun ModelsAndBridgeScreen(
     mcpConfig: Triple<Int, Boolean, String>,
     mcpState: McpServerState,
     failoverNotice: String? = null,
+    appCheckProviderLabel: String = "reCAPTCHA Enterprise",
+    hasManualDebugToken: Boolean = false,
     onDismissFailoverNotice: () -> Unit = {},
     onRefreshBuiltinToken: () -> Unit = {},
+    onSaveManualDebugToken: (String) -> Unit = {},
+    onClearManualDebugToken: () -> Unit = {},
     onSelectProvider: (ProviderType) -> Unit,
     onSaveProfile: (ProviderType, String, String, Boolean, String?) -> Unit,
     onClearKey: (ProviderType) -> Unit,
@@ -152,9 +156,13 @@ fun ModelsAndBridgeScreen(
                     config = config,
                     isActive = isActive,
                     testState = testState,
+                    appCheckProviderLabel = appCheckProviderLabel,
+                    hasManualDebugToken = hasManualDebugToken,
                     onSelect = { onSelectProvider(type) },
                     onSwitchToBuiltinGemini = { onSelectProvider(ProviderType.BUILTIN_GEMINI) },
                     onRefreshBuiltinToken = onRefreshBuiltinToken,
+                    onSaveManualDebugToken = onSaveManualDebugToken,
+                    onClearManualDebugToken = onClearManualDebugToken,
                     onSave = { modelId, baseUrl, vision, apiKey ->
                         onSaveProfile(type, modelId, baseUrl, vision, apiKey)
                     },
@@ -184,9 +192,13 @@ private fun ProviderProfileCard(
     config: ModelProviderConfig,
     isActive: Boolean,
     testState: ConnectionTestState,
+    appCheckProviderLabel: String,
+    hasManualDebugToken: Boolean,
     onSelect: () -> Unit,
     onSwitchToBuiltinGemini: () -> Unit,
     onRefreshBuiltinToken: () -> Unit,
+    onSaveManualDebugToken: (String) -> Unit,
+    onClearManualDebugToken: () -> Unit,
     onSave: (String, String, Boolean, String?) -> Unit,
     onClearKey: () -> Unit,
     onTest: () -> Unit
@@ -197,6 +209,8 @@ private fun ProviderProfileCard(
     var visionEnabled by remember(config.visionEnabled) { mutableStateOf(config.visionEnabled) }
     var apiKeyInput by remember { mutableStateOf("") }
     var showKey by remember { mutableStateOf(false) }
+    var debugTokenInput by remember { mutableStateOf("") }
+    var showDebugTokenEditor by remember { mutableStateOf(false) }
 
     Surface(
         onClick = { expanded = !expanded },
@@ -375,10 +389,51 @@ private fun ProviderProfileCard(
                     }
                 } else {
                     Text(
-                        text = "Built-in Gemini uses Firebase AI Logic + App Check attestation with no expiring user API key. External providers automatically fail over here if their key expires.",
+                        text = "Built-in Gemini uses Firebase AI Logic ($appCheckProviderLabel) with no expiring user API key. External providers automatically fail over here if their key expires.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    val hasAppCheckFailure = testState is ConnectionTestState.Failure &&
+                        (testState.error.contains("app check", ignoreCase = true) ||
+                            testState.error.contains("attestation", ignoreCase = true) ||
+                            testState.error.contains("token", ignoreCase = true))
+                    if (hasAppCheckFailure || hasManualDebugToken || showDebugTokenEditor) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = debugTokenInput,
+                                onValueChange = { debugTokenInput = it },
+                                label = { Text("Optional Firebase App Check Debug Token") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth().testTag("builtin_debug_token_input")
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = {
+                                        if (debugTokenInput.isNotBlank()) {
+                                            onSaveManualDebugToken(debugTokenInput)
+                                            debugTokenInput = ""
+                                            showDebugTokenEditor = false
+                                        }
+                                    },
+                                    enabled = debugTokenInput.isNotBlank(),
+                                    modifier = Modifier.heightIn(min = 48.dp).testTag("save_builtin_debug_token_button")
+                                ) {
+                                    Text("Apply Debug Token")
+                                }
+                                if (hasManualDebugToken) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            onClearManualDebugToken()
+                                            showDebugTokenEditor = false
+                                        },
+                                        modifier = Modifier.heightIn(min = 48.dp).testTag("clear_builtin_debug_token_button")
+                                    ) {
+                                        Text("Use reCAPTCHA")
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 Row(

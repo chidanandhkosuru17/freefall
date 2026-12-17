@@ -15,6 +15,10 @@ import com.example.agent.FreefallAccessibilityService
 import com.example.agent.FreefallAgentService
 import com.example.agent.FreefallRuntime
 import com.example.agent.VoiceState
+import com.example.ai.clearManualAppCheckDebugToken
+import com.example.ai.getAppCheckProviderLabel
+import com.example.ai.hasManualAppCheckDebugToken
+import com.example.ai.saveManualAppCheckDebugToken
 import com.example.data.local.ActionStepEntity
 import com.example.data.local.ExecutionSessionEntity
 import com.example.model.AgentMode
@@ -111,6 +115,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _doctorRunning = MutableStateFlow(false)
     val doctorRunning: StateFlow<Boolean> = _doctorRunning.asStateFlow()
+
+    private val _appCheckProviderLabel = MutableStateFlow(getAppCheckProviderLabel(ctx))
+    val appCheckProviderLabel: StateFlow<String> = _appCheckProviderLabel.asStateFlow()
+
+    private val _hasManualDebugToken = MutableStateFlow(hasManualAppCheckDebugToken(ctx))
+    val hasManualDebugToken: StateFlow<Boolean> = _hasManualDebugToken.asStateFlow()
 
     private val accessibilityMgr = ctx.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
     private val accessibilityStateListener = AccessibilityManager.AccessibilityStateChangeListener {
@@ -363,6 +373,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshBuiltinGeminiToken() {
         viewModelScope.launch {
+            _connectionTests.value = _connectionTests.value + (ProviderType.BUILTIN_GEMINI to ConnectionTestState.Testing)
+            val result = orchestrator.refreshBuiltinGeminiTokenAndTest()
+            _appCheckProviderLabel.value = getAppCheckProviderLabel(ctx)
+            _hasManualDebugToken.value = hasManualAppCheckDebugToken(ctx)
+            _connectionTests.value = _connectionTests.value + (ProviderType.BUILTIN_GEMINI to result)
+        }
+    }
+
+    fun saveManualDebugToken(token: String) {
+        viewModelScope.launch {
+            if (!saveManualAppCheckDebugToken(ctx, token)) return@launch
+            _appCheckProviderLabel.value = getAppCheckProviderLabel(ctx)
+            _hasManualDebugToken.value = hasManualAppCheckDebugToken(ctx)
+            _connectionTests.value = _connectionTests.value + (ProviderType.BUILTIN_GEMINI to ConnectionTestState.Testing)
+            val result = orchestrator.refreshBuiltinGeminiTokenAndTest()
+            _connectionTests.value = _connectionTests.value + (ProviderType.BUILTIN_GEMINI to result)
+        }
+    }
+
+    fun clearManualDebugToken() {
+        viewModelScope.launch {
+            clearManualAppCheckDebugToken(ctx)
+            _appCheckProviderLabel.value = getAppCheckProviderLabel(ctx)
+            _hasManualDebugToken.value = hasManualAppCheckDebugToken(ctx)
             _connectionTests.value = _connectionTests.value + (ProviderType.BUILTIN_GEMINI to ConnectionTestState.Testing)
             val result = orchestrator.refreshBuiltinGeminiTokenAndTest()
             _connectionTests.value = _connectionTests.value + (ProviderType.BUILTIN_GEMINI to result)

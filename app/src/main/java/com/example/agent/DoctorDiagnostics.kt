@@ -8,6 +8,7 @@ import android.provider.Settings
 import androidx.core.content.ContextCompat
 import com.example.ai.GeminiAiClient
 import com.example.ai.ModelRouter
+import com.example.ai.getAppCheckProviderLabel
 import com.example.ai.isAppCheckReady
 import com.example.data.local.SettingsRepository
 import com.example.model.ConnectionTestState
@@ -118,10 +119,11 @@ object DoctorDiagnostics {
         }
 
         val appCheckReady = isAppCheckReady(context)
+        val appCheckProvider = getAppCheckProviderLabel(context)
         checks += DoctorCheckItem(
             title = "Built-in Gemini App Check",
             detail = if (appCheckReady) {
-                "Keyless Firebase AI Logic active (no expiring user key)"
+                "Keyless Firebase AI Logic active ($appCheckProvider)"
             } else {
                 "Firebase App Check not initialized"
             },

@@ -133,6 +133,8 @@ fun FreefallApp(
     val hologramTheme by viewModel.hologramTheme.collectAsStateWithLifecycle()
     val diagnosticState by viewModel.diagnosticState.collectAsStateWithLifecycle()
     val failoverNotice by viewModel.failoverNotice.collectAsStateWithLifecycle()
+    val appCheckProviderLabel by viewModel.appCheckProviderLabel.collectAsStateWithLifecycle()
+    val hasManualDebugToken by viewModel.hasManualDebugToken.collectAsStateWithLifecycle()
     var showSettingsDialog by remember { mutableStateOf(false) }
 
     val activeConfig = providerConfigs[activeProviderType]
@@ -302,8 +304,12 @@ fun FreefallApp(
                                 mcpConfig = mcpConfig,
                                 mcpState = mcpState,
                                 failoverNotice = failoverNotice,
+                                appCheckProviderLabel = appCheckProviderLabel,
+                                hasManualDebugToken = hasManualDebugToken,
                                 onDismissFailoverNotice = viewModel::dismissFailoverNotice,
                                 onRefreshBuiltinToken = viewModel::refreshBuiltinGeminiToken,
+                                onSaveManualDebugToken = viewModel::saveManualDebugToken,
+                                onClearManualDebugToken = viewModel::clearManualDebugToken,
                                 onSelectProvider = viewModel::setActiveProvider,
                                 onSaveProfile = viewModel::saveProviderProfile,
                                 onClearKey = viewModel::clearProviderKey,

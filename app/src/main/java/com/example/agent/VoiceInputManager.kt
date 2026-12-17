@@ -42,7 +42,7 @@ class VoiceInputManager(private val context: Context) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val geminiClient = GeminiAiClient()
+    private val geminiClient = GeminiAiClient(context.applicationContext)
 
     private var recognizer: SpeechRecognizer? = null
     private var audioFallbackJob: Job? = null
